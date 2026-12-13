@@ -1,0 +1,537 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::config::{AppConfig, PanelVisibility};
+use crate::model::{AgentSession, Snapshot};
+use crate::theme::THEME_NAMES;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortColumn {
+    #[default]
+    StatusRecent,
+    CostDesc,
+    MemoryDesc,
+    ContextDesc,
+    TokensDesc,
+}
+
+impl SortColumn {
+    pub fn next(self) -> Self {
+        match self {
+            Self::StatusRecent => Self::CostDesc,
+            Self::CostDesc => Self::MemoryDesc,
+            Self::MemoryDesc => Self::ContextDesc,
+            Self::ContextDesc => Self::TokensDesc,
+            Self::TokensDesc => Self::StatusRecent,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StatusRecent => "status",
+            Self::CostDesc => "cost",
+            Self::MemoryDesc => "mem",
+            Self::ContextDesc => "ctx%",
+            Self::TokensDesc => "tokens",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DetailTab {
+    #[default]
+    Peek,
+    Chat,
+    Timeline,
+    Files,
+}
+
+impl DetailTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Peek => "Peek",
+            Self::Chat => "Chat",
+            Self::Timeline => "Timeline",
+            Self::Files => "Files",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NarrowTab {
+    #[default]
+    Work,
+    Usage,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    None,
+    View,
+    Theme {
+        cursor: usize,
+        original_theme: String,
+    },
+    Config {
+        cursor: usize,
+    },
+    Help,
+    ConfirmKillSession {
+        pid: u32,
+        process_start_ms: u64,
+        project_name: String,
+        shared_session_count: usize,
+    },
+    ConfirmKillOrphans {
+        count: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    None,
+    Quit,
+    ManualRefresh,
+    JumpSelected,
+    JumpLastBell,
+    SaveConfig,
+    KillPid { pid: u32, expected_start_ms: u64 },
+    KillAllOrphans,
+}
+
+pub struct UiState {
+    pub selected: usize,
+    pub filter_text: String,
+    pub filter_editing: bool,
+    pub sort: SortColumn,
+    pub tree_expanded: bool,
+    pub detail_tab: DetailTab,
+    pub narrow_tab: NarrowTab,
+    pub narrow_zoom: i8,
+    pub peek_scroll: u16,
+    pub modal: ActiveModal,
+    pub panels: PanelVisibility,
+    pub theme_name: String,
+    pub bell_enabled: bool,
+    pub hide_mcp_in_sessions: bool,
+    pub hidden_agents: Vec<String>,
+    pub status_message: Option<String>,
+    pub anim_frame: u8,
+}
+
+impl UiState {
+    pub fn from_config(
+        cfg: &AppConfig,
+        theme_override: Option<&str>,
+        bell_override: Option<bool>,
+    ) -> Self {
+        Self {
+            selected: 0,
+            filter_text: String::new(),
+            filter_editing: false,
+            sort: SortColumn::default(),
+            tree_expanded: true,
+            detail_tab: DetailTab::Peek,
+            narrow_tab: NarrowTab::Work,
+            narrow_zoom: 0,
+            peek_scroll: 0,
+            modal: ActiveModal::None,
+            panels: cfg.panels.clone(),
+            theme_name: theme_override
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| cfg.theme.clone()),
+            bell_enabled: bell_override.unwrap_or(cfg.bell),
+            hide_mcp_in_sessions: cfg.hide_mcp_in_sessions,
+            hidden_agents: cfg.hidden_agents.clone(),
+            status_message: None,
+            anim_frame: 0,
+        }
+    }
+
+    pub fn apply_to_config(&self, cfg: &mut AppConfig) {
+        cfg.theme = self.theme_name.clone();
+        cfg.bell = self.bell_enabled;
+        cfg.hide_mcp_in_sessions = self.hide_mcp_in_sessions;
+        cfg.hidden_agents = self.hidden_agents.clone();
+        cfg.panels = self.panels.clone();
+    }
+
+    /// Return filtered and sorted session references for display & selection.
+    pub fn visible_sessions<'a>(&self, snap: &'a Snapshot) -> Vec<&'a AgentSession> {
+        let q = self.filter_text.trim().to_ascii_lowercase();
+        let mut list: Vec<&'a AgentSession> = snap
+            .sessions
+            .iter()
+            .filter(|s| {
+                if q.is_empty() {
+                    return true;
+                }
+                s.project_name.to_ascii_lowercase().contains(&q)
+                    || s.provider.to_ascii_lowercase().contains(&q)
+                    || s.model.to_ascii_lowercase().contains(&q)
+                    || s.display_summary().to_ascii_lowercase().contains(&q)
+                    || s.git_branch
+                        .as_deref()
+                        .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
+            })
+            .collect();
+
+        match self.sort {
+            SortColumn::StatusRecent => list.sort_by(|a, b| {
+                a.status
+                    .sort_rank()
+                    .cmp(&b.status.sort_rank())
+                    .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+                    .then_with(|| a.pid.cmp(&b.pid))
+            }),
+            SortColumn::CostDesc => list.sort_by(|a, b| {
+                b.cost
+                    .total_usd
+                    .partial_cmp(&a.cost.total_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            SortColumn::MemoryDesc => list.sort_by_key(|a| std::cmp::Reverse(a.memory.tree_bytes)),
+            SortColumn::ContextDesc => list.sort_by(|a, b| {
+                b.context_percent
+                    .partial_cmp(&a.context_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            SortColumn::TokensDesc => list.sort_by_key(|a| std::cmp::Reverse(a.total_tokens())),
+        }
+        list
+    }
+
+    pub fn clamp_selection(&mut self, len: usize) {
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    pub fn selected_session<'a>(&self, snap: &'a Snapshot) -> Option<&'a AgentSession> {
+        let vis = self.visible_sessions(snap);
+        vis.get(self.selected).copied()
+    }
+
+    /// Handle a crossterm `KeyEvent` cleanly (Section 11 Amendment #8: ignore `Release`,
+    /// allow `Repeat` only for navigation/scroll so Windows never double-fires toggles!).
+    pub fn handle_key(&mut self, key: KeyEvent, snap: &Snapshot) -> UiAction {
+        let is_nav = matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Char('j')
+                | KeyCode::Char('k')
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Char('[')
+                | KeyCode::Char(']')
+        );
+        if key.kind == KeyEventKind::Release || (key.kind == KeyEventKind::Repeat && !is_nav) {
+            return UiAction::None;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return UiAction::Quit;
+        }
+
+        // Handle active filter editing first
+        if self.filter_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter_editing = false;
+                    self.filter_text.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Enter => {
+                    self.filter_editing = false;
+                }
+                KeyCode::Backspace => {
+                    self.filter_text.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.filter_text.push(c);
+                    self.selected = 0;
+                }
+                _ => {}
+            }
+            return UiAction::None;
+        }
+
+        // Handle modal dialogs
+        match self.modal.clone() {
+            ActiveModal::Help => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+                ) {
+                    self.modal = ActiveModal::None;
+                }
+                return UiAction::None;
+            }
+            ActiveModal::View => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('v') | KeyCode::Enter => {
+                        self.modal = ActiveModal::None;
+                        return UiAction::SaveConfig;
+                    }
+                    KeyCode::Char('1') => self.panels.context = !self.panels.context,
+                    KeyCode::Char('2') => self.panels.quota = !self.panels.quota,
+                    KeyCode::Char('3') => self.panels.tokens = !self.panels.tokens,
+                    KeyCode::Char('4') => self.panels.projects = !self.panels.projects,
+                    KeyCode::Char('5') => self.panels.ports = !self.panels.ports,
+                    KeyCode::Char('6') => self.panels.sessions = !self.panels.sessions,
+                    KeyCode::Char('7') => self.panels.mcp = !self.panels.mcp,
+                    KeyCode::Char('8') | KeyCode::Char('p') => self.panels.peek = !self.panels.peek,
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::Theme {
+                mut cursor,
+                original_theme,
+            } => {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        cursor = cursor.saturating_sub(1);
+                        self.theme_name = THEME_NAMES[cursor].to_string();
+                        self.modal = ActiveModal::Theme {
+                            cursor,
+                            original_theme,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        cursor = (cursor + 1).min(THEME_NAMES.len() - 1);
+                        self.theme_name = THEME_NAMES[cursor].to_string();
+                        self.modal = ActiveModal::Theme {
+                            cursor,
+                            original_theme,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        self.theme_name = THEME_NAMES[cursor].to_string();
+                        self.modal = ActiveModal::None;
+                        self.status_message = Some(format!("Theme saved: {}", self.theme_name));
+                        return UiAction::SaveConfig;
+                    }
+                    KeyCode::Esc | KeyCode::Char('t') => {
+                        self.theme_name = original_theme;
+                        self.modal = ActiveModal::None;
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::Config { mut cursor } => {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        cursor = cursor.saturating_sub(1);
+                        self.modal = ActiveModal::Config { cursor };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        cursor = (cursor + 1).min(5);
+                        self.modal = ActiveModal::Config { cursor };
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        match cursor {
+                            0 => self.bell_enabled = !self.bell_enabled,
+                            1 => self.hide_mcp_in_sessions = !self.hide_mcp_in_sessions,
+                            2 => toggle_hidden_agent(&mut self.hidden_agents, "claude"),
+                            3 => toggle_hidden_agent(&mut self.hidden_agents, "codex"),
+                            4 => toggle_hidden_agent(&mut self.hidden_agents, "opencode"),
+                            5 => toggle_hidden_agent(&mut self.hidden_agents, "copilot"),
+                            _ => {}
+                        }
+                        return UiAction::SaveConfig;
+                    }
+                    KeyCode::Esc | KeyCode::Char('c') => {
+                        self.modal = ActiveModal::None;
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::ConfirmKillSession {
+                pid,
+                process_start_ms,
+                ..
+            } => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.modal = ActiveModal::None;
+                        return UiAction::KillPid {
+                            pid,
+                            expected_start_ms: process_start_ms,
+                        };
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.modal = ActiveModal::None;
+                        self.status_message = Some("Kill cancelled".into());
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::ConfirmKillOrphans { .. } => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.modal = ActiveModal::None;
+                        return UiAction::KillAllOrphans;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.modal = ActiveModal::None;
+                        self.status_message = Some("Orphan kill cancelled".into());
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::None => {}
+        }
+
+        // Main TUI keybindings
+        let vis_len = self.visible_sessions(snap).len();
+        self.clamp_selection(vis_len);
+
+        match key.code {
+            KeyCode::Char('q') => return UiAction::Quit,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected = self.selected.saturating_sub(1);
+                self.peek_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if vis_len > 0 {
+                    self.selected = (self.selected + 1).min(vis_len - 1);
+                    self.peek_scroll = 0;
+                }
+            }
+            KeyCode::PageUp | KeyCode::Char('[') => {
+                self.peek_scroll = self.peek_scroll.saturating_sub(2);
+            }
+            KeyCode::PageDown | KeyCode::Char(']') => {
+                self.peek_scroll = self.peek_scroll.saturating_add(2);
+            }
+            KeyCode::Enter => return UiAction::JumpSelected,
+            KeyCode::Char('b') => return UiAction::JumpLastBell,
+            KeyCode::Char('/') => {
+                self.filter_editing = true;
+            }
+            KeyCode::Esc => {
+                if !self.filter_text.is_empty() {
+                    self.filter_text.clear();
+                    self.selected = 0;
+                }
+                self.status_message = None;
+            }
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.status_message = Some(format!("Sort: {}", self.sort.label()));
+            }
+            KeyCode::Char('T') => {
+                self.tree_expanded = !self.tree_expanded;
+            }
+            KeyCode::Char('p') | KeyCode::Char('8') => {
+                if self.panels.peek && self.detail_tab == DetailTab::Peek {
+                    self.panels.peek = false;
+                } else {
+                    self.panels.peek = true;
+                    self.detail_tab = DetailTab::Peek;
+                }
+                self.peek_scroll = 0;
+            }
+            KeyCode::Char('l') => {
+                self.panels.peek = true;
+                self.detail_tab = if self.detail_tab == DetailTab::Timeline {
+                    DetailTab::Chat
+                } else {
+                    DetailTab::Timeline
+                };
+                self.peek_scroll = 0;
+            }
+            KeyCode::Char('f') => {
+                self.panels.peek = true;
+                self.detail_tab = if self.detail_tab == DetailTab::Files {
+                    DetailTab::Peek
+                } else {
+                    DetailTab::Files
+                };
+                self.peek_scroll = 0;
+            }
+            KeyCode::Char('1') => self.panels.context = !self.panels.context,
+            KeyCode::Char('2') => self.panels.quota = !self.panels.quota,
+            KeyCode::Char('3') => self.panels.tokens = !self.panels.tokens,
+            KeyCode::Char('4') => self.panels.projects = !self.panels.projects,
+            KeyCode::Char('5') => self.panels.ports = !self.panels.ports,
+            KeyCode::Char('6') => self.panels.sessions = !self.panels.sessions,
+            KeyCode::Char('7') => self.panels.mcp = !self.panels.mcp,
+            KeyCode::Char('M') => {
+                self.hide_mcp_in_sessions = !self.hide_mcp_in_sessions;
+                return UiAction::SaveConfig;
+            }
+            KeyCode::Char('v') => self.modal = ActiveModal::View,
+            KeyCode::Char('t') => {
+                let idx = THEME_NAMES
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&self.theme_name))
+                    .unwrap_or(0);
+                self.modal = ActiveModal::Theme {
+                    cursor: idx,
+                    original_theme: self.theme_name.clone(),
+                };
+            }
+            KeyCode::Char('c') => self.modal = ActiveModal::Config { cursor: 0 },
+            KeyCode::Char('?') => self.modal = ActiveModal::Help,
+            KeyCode::Char('r') => {
+                self.status_message = Some("Refreshing…".into());
+                return UiAction::ManualRefresh;
+            }
+            KeyCode::Char('x') => {
+                if let Some(sel) = self.selected_session(snap) {
+                    let shared_count = snap.sessions.iter().filter(|s| s.pid == sel.pid).count();
+                    self.modal = ActiveModal::ConfirmKillSession {
+                        pid: sel.pid,
+                        process_start_ms: sel.process_start_ms,
+                        project_name: sel.project_name.clone(),
+                        shared_session_count: if sel.owns_process_tree && shared_count <= 1 {
+                            1
+                        } else {
+                            shared_count.max(2)
+                        },
+                    };
+                }
+            }
+            KeyCode::Char('X') => {
+                if !snap.orphan_ports.is_empty() {
+                    self.modal = ActiveModal::ConfirmKillOrphans {
+                        count: snap.orphan_ports.len(),
+                    };
+                } else {
+                    self.status_message = Some("No orphan ports detected".into());
+                }
+            }
+            // Narrow-mode section tabs & zoom
+            KeyCode::Char('W') => self.narrow_tab = NarrowTab::Work,
+            KeyCode::Char('U') => self.narrow_tab = NarrowTab::Usage,
+            KeyCode::Char('S') => self.narrow_tab = NarrowTab::System,
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.narrow_zoom = (self.narrow_zoom + 1).min(3);
+            }
+            KeyCode::Char('-') => {
+                self.narrow_zoom = (self.narrow_zoom - 1).max(-3);
+            }
+            _ => {}
+        }
+
+        UiAction::None
+    }
+}
+
+fn toggle_hidden_agent(hidden: &mut Vec<String>, agent: &str) {
+    if let Some(pos) = hidden.iter().position(|h| h.eq_ignore_ascii_case(agent)) {
+        hidden.remove(pos);
+    } else {
+        hidden.push(agent.to_string());
+    }
+}

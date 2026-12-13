@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Build, Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test suite
+        run: cargo test --all-targets
+
+      - name: Provably Offline Gate (ZERO HTTP crates in cargo tree)
+        shell: bash
+        run: |
+          if cargo tree --prefix none | grep -iE '^(reqwest|hyper|ureq|curl|curl-sys|surf|isahc|http-body|h2) '; then
+            echo "ERROR: Forbidden HTTP client crate detected in dependency tree!"
+            exit 1
+          fi
+          echo "Offline gate passed: zero HTTP client crates."
+
+  msrv:
+    name: MSRV 1.89 (--locked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@1.89
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify MSRV check (--locked)
+        run: cargo check --locked --all-targets

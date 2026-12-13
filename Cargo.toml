@@ -1,0 +1,64 @@
+[package]
+name = "agenttop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Zero-config, provably offline async Rust btop for AI coding agents (Claude Code, Codex, OpenCode, Copilot CLI)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jafreck/agenttop"
+readme = "README.md"
+keywords = ["tui", "monitor", "ai", "agent", "claude", "copilot", "codex"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+# Async runtime & streams
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal"] }
+futures-util = { version = "0.3", default-features = false }
+
+# TUI & terminal I/O
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "all-widgets", "layout-cache"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+unicode-width = "0.2.3"
+
+# Event-driven filesystem watching
+notify = "8.2.2"
+notify-debouncer-mini = "0.7.0"
+
+# Bundled read-only SQLite (OpenCode v1/v2 + Copilot session-store.db; ZERO sqlite3 CLI forks)
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# Offline USD pricing database (ZERO HTTP crates)
+genai-prices = { version = "0.3.0", features = ["bundled"] }
+
+# Cross-platform host vitals & process tree
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+
+# CLI, config, serialization, time, diagnostics
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2"
+toml_edit = "0.25"
+dirs = "7.0.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15.0"
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dist]
+inherits = "release"
+lto = "thin"

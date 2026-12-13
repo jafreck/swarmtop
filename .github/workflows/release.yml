@@ -1,0 +1,77 @@
+name: Release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+jobs:
+  build:
+    name: Build release archive (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            ext: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify offline gate
+        shell: bash
+        run: |
+          ! cargo tree --prefix none | grep -iE '^(reqwest|hyper|ureq|curl|curl-sys|surf|isahc|http-body|h2) '
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            7z a "dist/agenttop-${{ matrix.target }}.zip" "target/${{ matrix.target }}/release/agenttop.exe" README.md LICENSE-MIT LICENSE-APACHE
+          else
+            tar -czf "dist/agenttop-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" agenttop -C "../../.." README.md LICENSE-MIT LICENSE-APACHE
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agenttop-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
