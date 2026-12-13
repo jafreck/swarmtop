@@ -48,15 +48,13 @@ impl Default for JumpRegistry {
 
 impl JumpRegistry {
     pub fn new() -> Self {
-        let mut jumpers: Vec<Box<dyn Jumper>> = vec![
+        let jumpers: Vec<Box<dyn Jumper>> = vec![
             Box::new(cmux::CmuxJumper),
             Box::new(tmux::TmuxJumper),
             Box::new(wezterm::WezTermJumper),
+            #[cfg(target_os = "macos")]
+            Box::new(iterm2::ITerm2Jumper),
         ];
-        #[cfg(target_os = "macos")]
-        {
-            jumpers.push(Box::new(iterm2::ITerm2Jumper));
-        }
         Self { jumpers }
     }
 

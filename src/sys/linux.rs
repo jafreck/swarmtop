@@ -332,7 +332,7 @@ fn decode_proc_addr(hex: &str, is_v6: bool) -> String {
     }
     if hex.len() == 32 {
         let mut bytes = [0u8; 16];
-        for (i, chunk) in hex.as_bytes().chunks_exact(8).enumerate() {
+        for (i, chunk) in hex.as_bytes().as_chunks::<8>().0.iter().enumerate() {
             if let Ok(s) = std::str::from_utf8(chunk)
                 && let Ok(word) = u32::from_str_radix(s, 16)
             {
