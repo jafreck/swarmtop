@@ -4,12 +4,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 
-use crate::model::{AgentSession, ChatRole, SessionStatus, Snapshot, ToolPeekState};
+use crate::model::{ChatRole, SessionStatus, Snapshot, ToolPeekState};
 use crate::sys::sanitize::{
     format_age, format_bytes, format_tokens, format_usd, truncate_display_width,
 };
 use crate::theme::Theme;
-use crate::ui::state::{DetailTab, UiState};
+use crate::ui::state::{DetailTab, SessionRow, UiState};
 use crate::ui::widgets::notch_block;
 
 /// Render Panel 6 (Sessions table + expandable subagent tree) and optional Panel 8 (Inline Peek/Detail).
@@ -17,7 +17,7 @@ pub fn render_sessions_and_peek(
     frame: &mut Frame<'_>,
     area: Rect,
     snap: &Snapshot,
-    state: &UiState,
+    state: &mut UiState,
     theme: &Theme,
 ) {
     let show_peek = state.panels.peek && area.height >= 12;
@@ -35,7 +35,7 @@ pub fn render_sessions_and_peek(
     render_sessions_table(frame, table_area, snap, state, theme);
 
     if let Some(pa) = peek_area {
-        let selected = state.selected_session(snap);
+        let selected = state.selected_row(snap);
         render_detail_peek_pane(frame, pa, selected, state, theme);
     }
 }
@@ -44,13 +44,18 @@ fn render_sessions_table(
     frame: &mut Frame<'_>,
     area: Rect,
     snap: &Snapshot,
-    state: &UiState,
+    state: &mut UiState,
     theme: &Theme,
 ) {
     let title = format!(
-        "sessions ({}) · sort:{}",
+        "sessions ({}) · sort:{} · done:{} [d]",
         snap.sessions.len(),
-        state.sort.label()
+        state.sort.label(),
+        if state.hide_completed_subagents {
+            "hidden"
+        } else {
+            "shown"
+        },
     );
     let block = notch_block(Some(6), &title, true, theme);
     let inner = block.inner(area);
@@ -60,8 +65,10 @@ fn render_sessions_table(
         return;
     }
 
-    let visible = state.visible_sessions(snap);
+    let visible = state.visible_rows(snap);
+    state.clamp_selection(visible.len());
     if visible.is_empty() {
+        state.session_table.select(None);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 if state.filter_text.is_empty() {
@@ -76,7 +83,7 @@ fn render_sessions_table(
         return;
     }
 
-    let show_tmux = area.width >= 140 && visible.iter().any(|s| s.tmux.is_some());
+    let show_tmux = area.width >= 140 && visible.iter().any(|row| row.session().tmux.is_some());
 
     let mut header_cells = vec![
         Cell::from("AGT"),
@@ -126,7 +133,7 @@ fn render_sessions_table(
     let summary_budget = (inner.width.saturating_sub(fixed_w) as usize).max(12);
 
     let mut rows: Vec<Row<'_>> = Vec::new();
-    for (idx, s) in visible.iter().enumerate() {
+    for (idx, row) in visible.iter().copied().enumerate() {
         let is_sel = idx == state.selected;
         let base_style = if is_sel {
             Style::default()
@@ -137,6 +144,49 @@ fn render_sessions_table(
             Style::default().fg(theme.fg)
         };
 
+        if let SessionRow::Subagent {
+            agent: sub, last, ..
+        } = row
+        {
+            let branch_glyph = if last { "└─" } else { "├─" };
+            let sub_color = if sub.status.is_active() {
+                theme.ok
+            } else {
+                theme.muted
+            };
+            let mut cells = vec![
+                Cell::from(format!("  {branch_glyph}")).style(Style::default().fg(theme.border)),
+                Cell::from(sub.status.icon()).style(Style::default().fg(sub_color)),
+                Cell::from(truncate_display_width(&sub.name, 20))
+                    .style(Style::default().fg(theme.muted)),
+            ];
+            if show_tmux {
+                cells.push(Cell::from(""));
+            }
+            cells.extend([
+                Cell::from(truncate_display_width(
+                    sub.model.as_deref().unwrap_or("—"),
+                    16,
+                ))
+                .style(Style::default().fg(theme.muted)),
+                Cell::from(""),
+                Cell::from(format_tokens(sub.tokens)).style(Style::default().fg(theme.muted)),
+                Cell::from(""),
+                Cell::from(""),
+                Cell::from(
+                    sub.duration_ms
+                        .map(|d| format!("{}s", d / 1000))
+                        .unwrap_or_default(),
+                )
+                .style(Style::default().fg(theme.muted)),
+                Cell::from(format!("subagent · {} tool calls", sub.tool_calls))
+                    .style(Style::default().fg(theme.muted)),
+            ]);
+            rows.push(Row::new(cells).style(base_style));
+            continue;
+        }
+
+        let s = row.session();
         let status_color = match s.status {
             SessionStatus::Executing | SessionStatus::Thinking => theme.ok,
             SessionStatus::WaitingForApproval => theme.approval,
@@ -191,66 +241,20 @@ fn render_sessions_table(
         ]);
 
         rows.push(Row::new(cells).style(base_style));
-
-        // Expandable Subagent Tree (`T`)
-        if state.tree_expanded && !s.subagents.is_empty() {
-            let sub_count = s.subagents.len();
-            for (si, sub) in s.subagents.iter().enumerate() {
-                let branch_glyph = if si + 1 == sub_count {
-                    "└─"
-                } else {
-                    "├─"
-                };
-                let sub_color = if sub.status.is_active() {
-                    theme.ok
-                } else {
-                    theme.muted
-                };
-                let mut scells = vec![
-                    Cell::from(format!("  {branch_glyph}"))
-                        .style(Style::default().fg(theme.border)),
-                    Cell::from(sub.status.icon()).style(Style::default().fg(sub_color)),
-                    Cell::from(truncate_display_width(&sub.name, 20))
-                        .style(Style::default().fg(theme.muted)),
-                ];
-                if show_tmux {
-                    scells.push(Cell::from(""));
-                }
-                scells.extend([
-                    Cell::from(truncate_display_width(
-                        sub.model.as_deref().unwrap_or("—"),
-                        16,
-                    ))
-                    .style(Style::default().fg(theme.muted)),
-                    Cell::from(""),
-                    Cell::from(format_tokens(sub.tokens)).style(Style::default().fg(theme.muted)),
-                    Cell::from(""),
-                    Cell::from(""),
-                    Cell::from(
-                        sub.duration_ms
-                            .map(|d| format!("{}s", d / 1000))
-                            .unwrap_or_default(),
-                    )
-                    .style(Style::default().fg(theme.muted)),
-                    Cell::from(format!("subagent · {} tool calls", sub.tool_calls))
-                        .style(Style::default().fg(theme.muted)),
-                ]);
-                rows.push(Row::new(scells));
-            }
-        }
     }
 
     let table = Table::new(rows, constraints)
         .header(header)
         .column_spacing(1);
-    frame.render_widget(table, inner);
+    state.session_table.select(Some(state.selected));
+    frame.render_stateful_widget(table, inner, &mut state.session_table);
 }
 
 /// Panel 8: Inline Tool-Call & Pending-Approval Peek / Chat / Timeline / File Audit pane.
 fn render_detail_peek_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    session: Option<&AgentSession>,
+    selected: Option<SessionRow<'_>>,
     state: &UiState,
     theme: &Theme,
 ) {
@@ -265,7 +269,7 @@ fn render_detail_peek_pane(
         return;
     }
 
-    let Some(s) = session else {
+    let Some(selected) = selected else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Select a session to inspect tool calls, pending approvals, and file accesses.",
@@ -275,6 +279,38 @@ fn render_detail_peek_pane(
         );
         return;
     };
+
+    let s = selected.session();
+    if let Some(sub) = selected.subagent() {
+        let lines = vec![
+            Line::from(format!(" Subagent: {} · {}", sub.name, sub.status.label())),
+            Line::from(format!(
+                " Parent: {} · {}",
+                s.project_name,
+                s.display_summary()
+            )),
+            Line::from(format!(
+                " Model: {} · Tokens: {} · Tool calls: {}",
+                sub.model.as_deref().unwrap_or("—"),
+                format_tokens(sub.tokens),
+                sub.tool_calls,
+            )),
+            Line::from(format!(
+                " Duration: {} · Enter jumps to the parent terminal",
+                sub.duration_ms
+                    .map(|d| format!("{}s", d / 1000))
+                    .unwrap_or_else(|| "—".into()),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(Style::default().fg(theme.fg))
+                .wrap(Wrap { trim: false })
+                .scroll((state.peek_scroll, 0)),
+            inner,
+        );
+        return;
+    }
 
     let mut lines: Vec<Line<'_>> = Vec::new();
 

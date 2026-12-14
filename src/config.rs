@@ -14,6 +14,7 @@ pub struct AppConfig {
     pub bell: bool,
     pub tmux_passthrough: bool,
     pub hide_mcp_in_sessions: bool,
+    pub hide_completed_subagents: bool,
     pub hidden_agents: Vec<String>,
     pub claude_config_dirs: Vec<PathBuf>,
     pub panels: PanelVisibility,
@@ -54,6 +55,7 @@ impl Default for AppConfig {
             bell: false,
             tmux_passthrough: false,
             hide_mcp_in_sessions: true,
+            hide_completed_subagents: false,
             hidden_agents: Vec::new(),
             claude_config_dirs: Vec::new(),
             panels: PanelVisibility::default(),
@@ -102,6 +104,7 @@ impl AppConfig {
         doc["bell"] = Item::Value(Value::from(self.bell));
         doc["tmux_passthrough"] = Item::Value(Value::from(self.tmux_passthrough));
         doc["hide_mcp_in_sessions"] = Item::Value(Value::from(self.hide_mcp_in_sessions));
+        doc["hide_completed_subagents"] = Item::Value(Value::from(self.hide_completed_subagents));
 
         let mut hidden_arr = Array::new();
         for a in &self.hidden_agents {
@@ -151,6 +154,7 @@ theme = \"btop\"
 bell = false
 tmux_passthrough = false
 hide_mcp_in_sessions = true
+hide_completed_subagents = false
 hidden_agents = []
 
 [panels]

@@ -1,7 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::widgets::TableState;
 
 use crate::config::{AppConfig, PanelVisibility};
-use crate::model::{AgentSession, Snapshot};
+use crate::model::{AgentSession, SessionStatus, Snapshot, SubagentInfo};
 use crate::theme::THEME_NAMES;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,8 +100,37 @@ pub enum UiAction {
     KillAllOrphans,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SessionRow<'a> {
+    Session(&'a AgentSession),
+    Subagent {
+        parent: &'a AgentSession,
+        agent: &'a SubagentInfo,
+        last: bool,
+    },
+}
+
+impl<'a> SessionRow<'a> {
+    pub fn session(self) -> &'a AgentSession {
+        match self {
+            Self::Session(session)
+            | Self::Subagent {
+                parent: session, ..
+            } => session,
+        }
+    }
+
+    pub fn subagent(self) -> Option<&'a SubagentInfo> {
+        match self {
+            Self::Session(_) => None,
+            Self::Subagent { agent, .. } => Some(agent),
+        }
+    }
+}
+
 pub struct UiState {
     pub selected: usize,
+    pub session_table: TableState,
     pub filter_text: String,
     pub filter_editing: bool,
     pub sort: SortColumn,
@@ -114,6 +144,7 @@ pub struct UiState {
     pub theme_name: String,
     pub bell_enabled: bool,
     pub hide_mcp_in_sessions: bool,
+    pub hide_completed_subagents: bool,
     pub hidden_agents: Vec<String>,
     pub status_message: Option<String>,
     pub anim_frame: u8,
@@ -127,6 +158,7 @@ impl UiState {
     ) -> Self {
         Self {
             selected: 0,
+            session_table: TableState::default(),
             filter_text: String::new(),
             filter_editing: false,
             sort: SortColumn::default(),
@@ -142,6 +174,7 @@ impl UiState {
                 .unwrap_or_else(|| cfg.theme.clone()),
             bell_enabled: bell_override.unwrap_or(cfg.bell),
             hide_mcp_in_sessions: cfg.hide_mcp_in_sessions,
+            hide_completed_subagents: cfg.hide_completed_subagents,
             hidden_agents: cfg.hidden_agents.clone(),
             status_message: None,
             anim_frame: 0,
@@ -152,6 +185,7 @@ impl UiState {
         cfg.theme = self.theme_name.clone();
         cfg.bell = self.bell_enabled;
         cfg.hide_mcp_in_sessions = self.hide_mcp_in_sessions;
+        cfg.hide_completed_subagents = self.hide_completed_subagents;
         cfg.hidden_agents = self.hidden_agents.clone();
         cfg.panels = self.panels.clone();
     }
@@ -201,6 +235,30 @@ impl UiState {
         list
     }
 
+    pub fn visible_rows<'a>(&self, snap: &'a Snapshot) -> Vec<SessionRow<'a>> {
+        let mut rows = Vec::new();
+        for session in self.visible_sessions(snap) {
+            rows.push(SessionRow::Session(session));
+            if self.tree_expanded {
+                let mut subagents = session
+                    .subagents
+                    .iter()
+                    .filter(|agent| {
+                        !self.hide_completed_subagents || agent.status != SessionStatus::Done
+                    })
+                    .peekable();
+                while let Some(agent) = subagents.next() {
+                    rows.push(SessionRow::Subagent {
+                        parent: session,
+                        agent,
+                        last: subagents.peek().is_none(),
+                    });
+                }
+            }
+        }
+        rows
+    }
+
     pub fn clamp_selection(&mut self, len: usize) {
         if len == 0 {
             self.selected = 0;
@@ -210,8 +268,50 @@ impl UiState {
     }
 
     pub fn selected_session<'a>(&self, snap: &'a Snapshot) -> Option<&'a AgentSession> {
-        let vis = self.visible_sessions(snap);
-        vis.get(self.selected).copied()
+        self.selected_row(snap).map(SessionRow::session)
+    }
+
+    pub fn selected_row<'a>(&self, snap: &'a Snapshot) -> Option<SessionRow<'a>> {
+        let rows = self.visible_rows(snap);
+        rows.get(self.selected.min(rows.len().saturating_sub(1)))
+            .copied()
+    }
+
+    pub fn reconcile_selection(&mut self, snap: &Snapshot, previous: Option<SessionRow<'_>>) {
+        let rows = self.visible_rows(snap);
+        if let Some(previous) = previous {
+            let same_session = |row: &SessionRow<'_>| {
+                row.session().provider == previous.session().provider
+                    && row.session().session_id == previous.session().session_id
+            };
+            if let Some(index) = rows
+                .iter()
+                .position(|row| {
+                    same_session(row)
+                        && row.subagent().map(|agent| &agent.id)
+                            == previous.subagent().map(|agent| &agent.id)
+                })
+                .or_else(|| {
+                    rows.iter()
+                        .position(|row| same_session(row) && row.subagent().is_none())
+                })
+            {
+                self.selected = index;
+            }
+        }
+        self.clamp_selection(rows.len());
+    }
+
+    fn toggle_completed_subagents(&mut self, snap: &Snapshot) -> UiAction {
+        let previous = self.selected_row(snap);
+        self.hide_completed_subagents = !self.hide_completed_subagents;
+        self.reconcile_selection(snap, previous);
+        self.status_message = Some(if self.hide_completed_subagents {
+            "Completed subagents hidden (d to show)".into()
+        } else {
+            "Completed subagents shown (d to hide)".into()
+        });
+        UiAction::SaveConfig
     }
 
     /// Handle a crossterm `KeyEvent` cleanly (Section 11 Amendment #8: ignore `Release`,
@@ -359,14 +459,14 @@ impl UiState {
                         self.modal = ActiveModal::Config { cursor };
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        cursor = (cursor + 1).min(5);
+                        cursor = (cursor + 1).min(6);
                         self.modal = ActiveModal::Config { cursor };
                     }
                     KeyCode::Home | KeyCode::Char('g') => {
                         self.modal = ActiveModal::Config { cursor: 0 };
                     }
                     KeyCode::End | KeyCode::Char('G') => {
-                        self.modal = ActiveModal::Config { cursor: 5 };
+                        self.modal = ActiveModal::Config { cursor: 6 };
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         match cursor {
@@ -376,6 +476,7 @@ impl UiState {
                             3 => toggle_hidden_agent(&mut self.hidden_agents, "codex"),
                             4 => toggle_hidden_agent(&mut self.hidden_agents, "opencode"),
                             5 => toggle_hidden_agent(&mut self.hidden_agents, "copilot"),
+                            6 => return self.toggle_completed_subagents(snap),
                             _ => {}
                         }
                         return UiAction::SaveConfig;
@@ -434,7 +535,7 @@ impl UiState {
         }
 
         // Main TUI keybindings
-        let vis_len = self.visible_sessions(snap).len();
+        let vis_len = self.visible_rows(snap).len();
         self.clamp_selection(vis_len);
 
         match key.code {
@@ -480,8 +581,11 @@ impl UiState {
                 self.status_message = Some(format!("Sort: {}", self.sort.label()));
             }
             KeyCode::Char('T') => {
+                let previous = self.selected_row(snap);
                 self.tree_expanded = !self.tree_expanded;
+                self.reconcile_selection(snap, previous);
             }
+            KeyCode::Char('d') => return self.toggle_completed_subagents(snap),
             KeyCode::Char('p') | KeyCode::Char('8') => {
                 if self.panels.peek && self.detail_tab == DetailTab::Peek {
                     self.panels.peek = false;
@@ -538,6 +642,15 @@ impl UiState {
                 return UiAction::ManualRefresh;
             }
             KeyCode::Char('x') => {
+                if self
+                    .selected_row(snap)
+                    .is_some_and(|row| row.subagent().is_some())
+                {
+                    self.status_message = Some(
+                        "Subagent has no independent PID; select its parent session to terminate it".into(),
+                    );
+                    return UiAction::None;
+                }
                 if let Some(sel) = self.selected_session(snap) {
                     let shared_count = snap.sessions.iter().filter(|s| s.pid == sel.pid).count();
                     self.modal = ActiveModal::ConfirmKillSession {

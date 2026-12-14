@@ -41,7 +41,7 @@ use self::panels::{
     render_quota_panel, render_tokens_panel,
 };
 use self::sessions::render_sessions_and_peek;
-use self::state::{NarrowTab, UiAction, UiState};
+use self::state::{NarrowTab, SessionRow, UiAction, UiState};
 
 /// RAII guard restoring terminal mode cleanly on exit or panic.
 struct TerminalGuard {
@@ -76,7 +76,7 @@ impl Drop for TerminalGuard {
 pub fn render_frame(
     frame: &mut Frame<'_>,
     snap: &Snapshot,
-    state: &UiState,
+    state: &mut UiState,
     theme: &Theme,
     demo: bool,
 ) {
@@ -132,7 +132,7 @@ fn render_desktop_body(
     frame: &mut Frame<'_>,
     area: Rect,
     snap: &Snapshot,
-    state: &UiState,
+    state: &mut UiState,
     theme: &Theme,
 ) {
     let show_ctx = state.panels.context;
@@ -197,7 +197,7 @@ fn render_narrow_body(
     frame: &mut Frame<'_>,
     area: Rect,
     snap: &Snapshot,
-    state: &UiState,
+    state: &mut UiState,
     theme: &Theme,
 ) {
     let chunks = Layout::default()
@@ -344,7 +344,7 @@ pub async fn run_tui(
     bell_tracker.observe(&current_snap);
 
     // Initial draw
-    draw_tui(&mut terminal, &current_snap, &state, &theme, opts.demo)?;
+    draw_tui(&mut terminal, &current_snap, &mut state, &theme, opts.demo)?;
 
     loop {
         let has_active = current_snap.aggregate.active_sessions > 0;
@@ -377,9 +377,9 @@ pub async fn run_tui(
             }
             changed = snap_rx.changed() => {
                 if changed.is_ok() {
-                    current_snap = snap_rx.borrow().clone();
-                    let vis_len = state.visible_sessions(&current_snap).len();
-                    state.clamp_selection(vis_len);
+                    let previous_snap = std::mem::replace(&mut current_snap, snap_rx.borrow().clone());
+                    let previous = state.selected_row(&previous_snap);
+                    state.reconcile_selection(&current_snap, previous);
 
                     let alerts = bell_tracker.observe(&current_snap);
                     if state.bell_enabled {
@@ -422,9 +422,9 @@ pub async fn run_tui(
             }
             changed = snap_rx.changed() => {
                 if changed.is_ok() {
-                    current_snap = snap_rx.borrow().clone();
-                    let vis_len = state.visible_sessions(&current_snap).len();
-                    state.clamp_selection(vis_len);
+                    let previous_snap = std::mem::replace(&mut current_snap, snap_rx.borrow().clone());
+                    let previous = state.selected_row(&previous_snap);
+                    state.reconcile_selection(&current_snap, previous);
 
                     let alerts = bell_tracker.observe(&current_snap);
                     if state.bell_enabled {
@@ -470,7 +470,8 @@ pub async fn run_tui(
                 let visible = state.visible_sessions(&current_snap);
                 let owned: Vec<_> = visible.iter().map(|s| (*s).clone()).collect();
                 if let Some(idx) = bell_tracker.find_session_index(&owned) {
-                    state.selected = idx;
+                    state
+                        .reconcile_selection(&current_snap, Some(SessionRow::Session(&owned[idx])));
                     let target = JumpTarget::from_session(&owned[idx]);
                     let outcome = perform_jump_async(Arc::clone(&jump_registry), target).await;
                     if apply_jump_outcome(&mut state, outcome) && opts.exit_on_jump {
@@ -540,7 +541,7 @@ pub async fn run_tui(
             }
         }
 
-        draw_tui(&mut terminal, &current_snap, &state, &theme, opts.demo)?;
+        draw_tui(&mut terminal, &current_snap, &mut state, &theme, opts.demo)?;
     }
 
     if let Some(tx) = stop_tx {
@@ -552,7 +553,7 @@ pub async fn run_tui(
 fn draw_tui(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     snap: &Snapshot,
-    state: &UiState,
+    state: &mut UiState,
     theme: &Theme,
     demo: bool,
 ) -> io::Result<()> {
