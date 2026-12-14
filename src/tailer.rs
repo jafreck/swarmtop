@@ -2,13 +2,66 @@ use std::collections::{HashMap, HashSet};
 #[cfg(not(windows))]
 use std::fs::Metadata;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Hard cap per JSONL line (16 MiB) so malformed or giant lines cannot exhaust memory.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+const SAMPLE_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+struct Checkpoint {
+    head: [u8; SAMPLE_BYTES],
+    tail: [u8; SAMPLE_BYTES],
+}
+
+impl Checkpoint {
+    const EMPTY: Self = Self {
+        head: [0; SAMPLE_BYTES],
+        tail: [0; SAMPLE_BYTES],
+    };
+
+    fn extend(&mut self, offset: u64, bytes: &[u8]) {
+        if offset < SAMPLE_BYTES as u64 {
+            let start = offset as usize;
+            let n = bytes.len().min(SAMPLE_BYTES - start);
+            self.head[start..start + n].copy_from_slice(&bytes[..n]);
+        }
+        let n = bytes.len().min(SAMPLE_BYTES);
+        self.tail.copy_within(n.., 0);
+        self.tail[SAMPLE_BYTES - n..].copy_from_slice(&bytes[bytes.len() - n..]);
+    }
+
+    // The newly opened file starts at zero; a successful check leaves it at offset.
+    fn matches(&self, file: &mut File, offset: u64, metrics: &TailerMetrics) -> io::Result<bool> {
+        let head_len = offset.min(SAMPLE_BYTES as u64) as usize;
+        let tail_len = (offset - head_len as u64).min(SAMPLE_BYTES as u64) as usize;
+        let mut sample = [0; SAMPLE_BYTES];
+        let mut compare = |file: &mut File, expected: &[u8]| {
+            let sample = &mut sample[..expected.len()];
+            match file.read_exact(sample) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            metrics
+                .bytes_read
+                .fetch_add(sample.len() as u64, Ordering::Relaxed);
+            Ok(sample == expected)
+        };
+        if !compare(file, &self.head[..head_len])? {
+            return Ok(false);
+        }
+        let tail_start = offset - tail_len as u64;
+        if tail_start > head_len as u64 {
+            file.seek(SeekFrom::Start(tail_start))?;
+        }
+        compare(file, &self.tail[SAMPLE_BYTES - tail_len..])
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(not(windows), derive(Copy))]
@@ -72,6 +125,22 @@ pub struct TailCursor<S> {
     pub oversized_lines_skipped: u64,
 }
 
+#[derive(Debug)]
+struct CachedTail<S> {
+    cursor: TailCursor<S>,
+    checkpoint: Checkpoint,
+    partial_metadata: Option<(u64, u128)>,
+}
+
+impl<S> CachedTail<S> {
+    fn unchanged(&self, key: &FileKey, len: u64, mtime: u128) -> bool {
+        self.partial_metadata.is_none()
+            && self.cursor.key == *key
+            && self.cursor.offset == len
+            && self.cursor.mtime_nanos == mtime
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailOutcome {
     /// File unchanged (zero reads; Windows opens once to verify file identity).
@@ -108,7 +177,7 @@ impl TailerMetrics {
 /// Generic incremental JSONL tailer cache keyed by canonicalized/normalized file path.
 #[derive(Debug)]
 pub struct TailerCache<S> {
-    cursors: HashMap<PathBuf, TailCursor<S>>,
+    cursors: HashMap<PathBuf, CachedTail<S>>,
     pub metrics: TailerMetrics,
 }
 
@@ -135,11 +204,11 @@ impl<S: Default> TailerCache<S> {
     }
 
     pub fn get(&self, path: &Path) -> Option<&TailCursor<S>> {
-        self.cursors.get(path)
+        self.cursors.get(path).map(|tail| &tail.cursor)
     }
 
     pub fn get_mut(&mut self, path: &Path) -> Option<&mut TailCursor<S>> {
-        self.cursors.get_mut(path)
+        self.cursors.get_mut(path).map(|tail| &mut tail.cursor)
     }
 
     /// Evict cursors for dead/closed files.
@@ -158,6 +227,11 @@ impl<S: Default> TailerCache<S> {
     /// - Never advances `offset` across an incomplete trailing line without `\n`.
     /// - Decodes bytes with `String::from_utf8_lossy` so invalid UTF-8 never halts tailing.
     /// - Only updates `mtime_nanos` once `offset == file_len`.
+    ///
+    /// Shrinks and equal-length modifications are replayed. Before continuing an apparent
+    /// append, compare the first and last 128 bytes of the *committed* prefix. Rewrites
+    /// preserving both samples can look like appends; same-key, same-length rewrites
+    /// with unchanged mtime are indistinguishable on the metadata-only fast path.
     pub fn tail_file<F>(&mut self, path: &Path, mut fold_line: F) -> io::Result<TailOutcome>
     where
         F: FnMut(&mut S, &str),
@@ -189,9 +263,7 @@ impl<S: Default> TailerCache<S> {
 
         #[cfg(not(windows))]
         if let Some(existing) = self.cursors.get(path)
-            && existing.key == file_key
-            && meta.len() == existing.offset
-            && mtime_nanos == existing.mtime_nanos
+            && existing.unchanged(&file_key, meta.len(), mtime_nanos)
         {
             self.metrics
                 .stat_short_circuits
@@ -199,7 +271,7 @@ impl<S: Default> TailerCache<S> {
             return Ok(TailOutcome::Unchanged);
         }
 
-        let file = match File::open(path) {
+        let mut file = match File::open(path) {
             Ok(f) => f,
             Err(e) if is_retryable_io(&e) => return Ok(TailOutcome::Retryable),
             Err(e) => return Err(e),
@@ -240,9 +312,7 @@ impl<S: Default> TailerCache<S> {
 
         #[cfg(windows)]
         if let Some(existing) = self.cursors.get(path)
-            && existing.key == opened_key
-            && opened_len == existing.offset
-            && opened_mtime == existing.mtime_nanos
+            && existing.unchanged(&opened_key, opened_len, opened_mtime)
         {
             self.metrics
                 .stat_short_circuits
@@ -250,35 +320,48 @@ impl<S: Default> TailerCache<S> {
             return Ok(TailOutcome::Unchanged);
         }
 
-        let cursor = self
+        let CachedTail {
+            cursor,
+            checkpoint,
+            partial_metadata,
+        } = self
             .cursors
             .entry(path.to_path_buf())
-            .or_insert_with(|| TailCursor {
-                #[cfg(not(windows))]
-                key: opened_key,
-                #[cfg(windows)]
-                key: opened_key.clone(),
-                offset: 0,
-                mtime_nanos: 0,
-                state: S::default(),
-                oversized_lines_skipped: 0,
+            .or_insert_with(|| CachedTail {
+                cursor: TailCursor {
+                    #[cfg(not(windows))]
+                    key: opened_key,
+                    #[cfg(windows)]
+                    key: opened_key.clone(),
+                    offset: 0,
+                    mtime_nanos: 0,
+                    state: S::default(),
+                    oversized_lines_skipped: 0,
+                },
+                checkpoint: Checkpoint::EMPTY,
+                partial_metadata: None,
             });
 
-        // Reset cursor on rotation (new inode/key) or truncation (file shorter than offset).
-        let mut rotated_or_truncated = false;
-        if cursor.key != opened_key || opened_len < cursor.offset {
+        let (previous_len, previous_mtime) =
+            partial_metadata.unwrap_or((cursor.offset, cursor.mtime_nanos));
+        let rotated_or_truncated = cursor.key != opened_key
+            || opened_len < cursor.offset
+            || opened_len < previous_len
+            || (cursor.offset > 0
+                && ((opened_len == previous_len && opened_mtime != previous_mtime)
+                    || !checkpoint.matches(&mut file, cursor.offset, &self.metrics)?));
+        if rotated_or_truncated {
+            file.rewind()?;
             cursor.key = opened_key;
             cursor.offset = 0;
             cursor.mtime_nanos = 0;
             cursor.state = S::default();
             cursor.oversized_lines_skipped = 0;
-            rotated_or_truncated = true;
+            *checkpoint = Checkpoint::EMPTY;
+            *partial_metadata = None;
         }
 
         let mut reader = BufReader::with_capacity(64 * 1024, file);
-        if cursor.offset > 0 {
-            reader.seek(SeekFrom::Start(cursor.offset))?;
-        }
 
         let mut lines_read = 0usize;
         let mut total_bytes = 0u64;
@@ -286,7 +369,13 @@ impl<S: Default> TailerCache<S> {
 
         loop {
             line_buf.clear();
-            let read_res = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES)?;
+            let read_res = read_bounded_line(
+                &mut reader,
+                &mut line_buf,
+                MAX_LINE_BYTES,
+                cursor.offset,
+                checkpoint,
+            )?;
             match read_res {
                 BoundedLine::Eof => break,
                 BoundedLine::Incomplete => {
@@ -333,6 +422,9 @@ impl<S: Default> TailerCache<S> {
         // trailing line won't be permanently skipped if the writer finishes within the same mtime tick.
         if cursor.offset == opened_len {
             cursor.mtime_nanos = opened_mtime;
+            *partial_metadata = None;
+        } else {
+            *partial_metadata = Some((opened_len, opened_mtime));
         }
 
         if lines_read > 0 || rotated_or_truncated {
@@ -358,9 +450,12 @@ fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,
+    offset: u64,
+    checkpoint: &mut Checkpoint,
 ) -> io::Result<BoundedLine> {
     let mut total = 0usize;
     let mut oversized = false;
+    let mut pending = None;
 
     loop {
         let available = match reader.fill_buf() {
@@ -380,29 +475,34 @@ fn read_bounded_line<R: BufRead>(
             });
         }
 
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            let take = nl_pos + 1;
-            if !oversized && total + take <= max_bytes {
-                out.extend_from_slice(&available[..take]);
-                total += take;
-                reader.consume(take);
-                return Ok(BoundedLine::Complete(total));
-            } else {
-                total += take;
-                reader.consume(take);
-                out.clear();
-                return Ok(BoundedLine::OversizedComplete(total));
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |pos| pos + 1);
+        let bytes = &available[..take];
+        let pos = offset + total as u64;
+        if newline.is_some() {
+            if let Some(partial) = pending {
+                *checkpoint = partial;
             }
+            checkpoint.extend(pos, bytes);
         } else {
-            let len = available.len();
-            if !oversized && total + len <= max_bytes {
-                out.extend_from_slice(available);
+            // A spanning line may still be incomplete at EOF. Publish its evidence
+            // only once the newline arrives, at the same boundary as cursor.offset.
+            pending.get_or_insert(*checkpoint).extend(pos, bytes);
+        }
+        total += take;
+        if !oversized && total <= max_bytes {
+            out.extend_from_slice(bytes);
+        } else {
+            oversized = true;
+            out.clear();
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(if oversized {
+                BoundedLine::OversizedComplete(total)
             } else {
-                oversized = true;
-                out.clear();
-            }
-            total += len;
-            reader.consume(len);
+                BoundedLine::Complete(total)
+            });
         }
     }
 }

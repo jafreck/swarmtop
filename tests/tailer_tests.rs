@@ -75,6 +75,101 @@ fn tailer_handles_truncation_and_rotation() {
 }
 
 #[test]
+fn tailer_detects_regrowth_even_with_a_shared_suffix() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("log.jsonl");
+    let common = "shared".repeat(1024);
+    fs::write(&file, format!("old\n{common}\n")).unwrap();
+    let mut cache = TailerCache::<Vec<String>>::new();
+    let fold = |st: &mut Vec<String>, line: &str| st.push(line.to_owned());
+    cache.tail_file(&file, fold).unwrap();
+
+    fs::write(&file, format!("new\n{common}\nmore\n")).unwrap();
+    cache.tail_file(&file, fold).unwrap();
+    assert_eq!(cache.get(&file).unwrap().state, ["new", &common, "more"]);
+
+    OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b"latest\n")
+        .unwrap();
+    cache.metrics.reset();
+    let outcome = cache.tail_file(&file, fold).unwrap();
+    assert_eq!(
+        outcome,
+        TailOutcome::Updated {
+            lines_read: 1,
+            bytes_read: 7
+        }
+    );
+    assert!(
+        cache.metrics.bytes_read() < 1024,
+        "must not rescan the large prefix on append"
+    );
+    assert_eq!(
+        cache.get(&file).unwrap().state,
+        ["new", &common, "more", "latest"]
+    );
+}
+
+#[test]
+fn tailer_detects_regrowth_past_partial_line_with_a_shared_header() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("log.jsonl");
+    let common = "header".repeat(64);
+    let partial = "x".repeat(80_000);
+    fs::write(&file, format!("{common}\nold\n{partial}")).unwrap();
+    let mut cache = TailerCache::<Vec<String>>::new();
+    let fold = |st: &mut Vec<String>, line: &str| st.push(line.to_owned());
+    cache.tail_file(&file, fold).unwrap();
+    assert_eq!(cache.get(&file).unwrap().state, [&common, "old"]);
+
+    fs::write(&file, format!("{common}\nnew\n{partial}\nlast")).unwrap();
+    cache.tail_file(&file, fold).unwrap();
+    assert_eq!(cache.get(&file).unwrap().state, [&common, "new", &partial]);
+
+    OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b" line\n")
+        .unwrap();
+    let outcome = cache.tail_file(&file, fold).unwrap();
+    assert!(matches!(
+        outcome,
+        TailOutcome::Updated { lines_read: 1, .. }
+    ));
+    assert_eq!(
+        cache.get(&file).unwrap().state,
+        [&common, "new", &partial, "last line"]
+    );
+}
+
+#[test]
+fn tailer_replays_equal_length_modified_file_even_when_only_middle_changed() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("log.jsonl");
+    let common = "header".repeat(64);
+    for suffix in ["", "unfinished"] {
+        fs::write(&file, format!("{common}\nold\n{common}\n{suffix}")).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let mut cache = TailerCache::<Vec<String>>::new();
+        let fold = |st: &mut Vec<String>, line: &str| st.push(line.to_owned());
+        cache.tail_file(&file, fold).unwrap();
+
+        fs::write(&file, format!("{common}\nnew\n{common}\n{suffix}")).unwrap();
+        cache.tail_file(&file, fold).unwrap();
+        assert_eq!(cache.get(&file).unwrap().state, [&common, "new", &common]);
+    }
+}
+
+#[test]
 fn tailer_rotation_with_identical_metadata_restarts_from_beginning() {
     #[cfg(windows)]
     use std::os::windows::fs::FileTimesExt;
@@ -156,6 +251,16 @@ fn tailer_invalid_utf8_lossy_and_oversized_line_cap() {
     assert_eq!(cursor.state.len(), 2);
     assert!(cursor.state[0].contains("bad-"));
     assert_eq!(cursor.state[1], "after-giant");
+
+    OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b"new\n")
+        .unwrap();
+    let result = cache.tail_file(&file, |st, l| st.push(l.into())).unwrap();
+    assert!(matches!(result, TailOutcome::Updated { lines_read: 1, .. }));
+    assert_eq!(cache.get(&file).unwrap().oversized_lines_skipped, 1);
 }
 
 #[cfg(unix)]

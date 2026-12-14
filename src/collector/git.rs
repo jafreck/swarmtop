@@ -59,6 +59,8 @@ impl GitCache {
         let mut handles = Vec::with_capacity(stale.len());
 
         for cwd in stale {
+            // Only publish the expired entry again if this refresh succeeds.
+            self.entries.remove(&cwd);
             let permit_sem = Arc::clone(&sem);
             handles.push(tokio::spawn(async move {
                 let _permit = permit_sem.acquire_owned().await.ok()?;
@@ -118,4 +120,42 @@ pub fn parse_git_porcelain_v2(text: &str) -> GitInfo {
         }
     }
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_refresh_evicts_only_expired_git_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone").to_str().unwrap().to_owned();
+        let invalid = dir.path().to_str().unwrap().to_owned();
+        // Prevent discovery of a parent repo even when TMPDIR is inside a worktree.
+        std::fs::write(dir.path().join(".git"), "gitdir: gone\n").unwrap();
+
+        let mut cache = GitCache::new();
+        let stale_info = GitInfo {
+            branch: Some("old-branch".into()),
+            dirty: true,
+            ..GitInfo::default()
+        };
+        let now = Instant::now();
+        for cwd in [&missing, &invalid] {
+            cache.entries.insert(cwd.clone(), (now, stale_info.clone()));
+        }
+        let cwds = vec![missing.clone(), invalid.clone()];
+        cache.refresh_cwds(cwds.clone()).await;
+        assert!(cache.get(&missing).unwrap().dirty);
+        assert_eq!(
+            cache.get(&invalid).unwrap().branch.as_deref(),
+            Some("old-branch")
+        );
+
+        for (ts, _) in cache.entries.values_mut() {
+            *ts -= GitCache::TTL;
+        }
+        cache.refresh_cwds(cwds).await;
+        assert!(cache.snapshot_map().is_empty());
+    }
 }
