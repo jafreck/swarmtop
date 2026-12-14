@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, Metadata};
+#[cfg(not(windows))]
+use std::fs::Metadata;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,19 +10,23 @@ use std::time::UNIX_EPOCH;
 /// Hard cap per JSONL line (16 MiB) so malformed or giant lines cannot exhaust memory.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(not(windows), derive(Copy))]
 pub struct FileKey {
     #[cfg(unix)]
     pub dev: u64,
     #[cfg(unix)]
     pub ino: u64,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub handle: std::sync::Arc<same_file::Handle>,
+    #[cfg(not(any(unix, windows)))]
     pub path_hash: u64,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub created_nanos: u128,
 }
 
 impl FileKey {
+    #[cfg(not(windows))]
     pub fn from_metadata(path: &Path, meta: &Metadata) -> Self {
         #[cfg(unix)]
         {
@@ -31,7 +37,7 @@ impl FileKey {
                 ino: meta.ino(),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -48,6 +54,13 @@ impl FileKey {
             }
         }
     }
+
+    #[cfg(windows)]
+    pub fn from_file(file: &File) -> io::Result<Self> {
+        Ok(Self {
+            handle: std::sync::Arc::new(same_file::Handle::from_file(file.try_clone()?)?),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,7 +74,7 @@ pub struct TailCursor<S> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailOutcome {
-    /// File unchanged (fast stat short-circuit, zero open/read).
+    /// File unchanged (zero reads; Windows opens once to verify file identity).
     Unchanged,
     /// Parsed one or more complete lines (or reset after rotation/truncation).
     Updated { lines_read: usize, bytes_read: u64 },
@@ -140,6 +153,7 @@ impl<S: Default> TailerCache<S> {
     /// Safety guarantees:
     /// - Single `symlink_metadata` check rejects symlinks, directories, and special files.
     /// - On Unix, verifies opened `File::metadata()` matches `(dev, ino)` to prevent TOCTOU swaps.
+    /// - On Windows, checks volume/file IDs on every tick; keeps an identity handle to prevent ID reuse.
     /// - Caps line buffers at `MAX_LINE_BYTES` (16 MiB), safely draining oversized lines.
     /// - Never advances `offset` across an incomplete trailing line without `\n`.
     /// - Decodes bytes with `String::from_utf8_lossy` so invalid UTF-8 never halts tailing.
@@ -164,8 +178,8 @@ impl<S: Default> TailerCache<S> {
             ));
         }
 
+        #[cfg(not(windows))]
         let file_key = FileKey::from_metadata(path, &meta);
-        let file_len = meta.len();
         let mtime_nanos = meta
             .modified()
             .ok()
@@ -173,9 +187,10 @@ impl<S: Default> TailerCache<S> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
 
+        #[cfg(not(windows))]
         if let Some(existing) = self.cursors.get(path)
             && existing.key == file_key
-            && file_len == existing.offset
+            && meta.len() == existing.offset
             && mtime_nanos == existing.mtime_nanos
         {
             self.metrics
@@ -199,7 +214,14 @@ impl<S: Default> TailerCache<S> {
             ));
         }
 
+        #[cfg(not(windows))]
         let opened_key = FileKey::from_metadata(path, &opened_meta);
+        #[cfg(windows)]
+        let opened_key = match FileKey::from_file(&file) {
+            Ok(key) => key,
+            Err(e) if is_retryable_io(&e) => return Ok(TailOutcome::Retryable),
+            Err(e) => return Err(e),
+        };
         #[cfg(unix)]
         if opened_key != file_key {
             return Err(io::Error::new(
@@ -216,11 +238,26 @@ impl<S: Default> TailerCache<S> {
             .map(|d| d.as_nanos())
             .unwrap_or(mtime_nanos);
 
+        #[cfg(windows)]
+        if let Some(existing) = self.cursors.get(path)
+            && existing.key == opened_key
+            && opened_len == existing.offset
+            && opened_mtime == existing.mtime_nanos
+        {
+            self.metrics
+                .stat_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(TailOutcome::Unchanged);
+        }
+
         let cursor = self
             .cursors
             .entry(path.to_path_buf())
             .or_insert_with(|| TailCursor {
+                #[cfg(not(windows))]
                 key: opened_key,
+                #[cfg(windows)]
+                key: opened_key.clone(),
                 offset: 0,
                 mtime_nanos: 0,
                 state: S::default(),
