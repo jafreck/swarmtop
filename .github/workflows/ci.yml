@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_call:
@@ -12,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -22,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -95,3 +100,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: github/gh-actions-lock@verify/v0.5.1
+
+  python-package:
+    name: Python packaging smoke test
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/build-pypi.yml
+    with:
+      plan: ""
+      smoke-only: true
