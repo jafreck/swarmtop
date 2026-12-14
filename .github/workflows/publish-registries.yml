@@ -1,73 +1,211 @@
 name: Publish registries
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
-      plan:
+      release-run-id:
+        description: Successful tag-push Release workflow run to publish
         required: true
         type: string
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: publish-${{ inputs.release-run-id }}
+  cancel-in-progress: false
 
 jobs:
-  crates:
-    name: Publish crates.io
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+  verify:
+    name: Verify release provenance
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+      sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.release.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Publish crate
+      - name: Wait for and verify the source release run
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          test -n "$CARGO_REGISTRY_TOKEN" || { echo "::error::Configure the CARGO_REGISTRY_TOKEN repository secret"; exit 1; }
-          cargo publish --locked
+          RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+        with:
+          script: |
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            const { isReleaseRun } = require('./.github/scripts/verify-release.cjs');
+            const runId = process.env.RELEASE_RUN_ID;
+            assert.match(runId, /^[1-9]\d*$/, 'Invalid release run ID');
+            for (let attempt = 0; attempt < 20; attempt++) {
+              const { data: run } = await github.rest.actions.getWorkflowRun({
+                ...context.repo, run_id: runId,
+              });
+              if (run.status === 'completed') {
+                assert(isReleaseRun(run, process.env.GITHUB_REPOSITORY), 'Not a successful release push from this repository');
+                fs.writeFileSync('release-run.json', JSON.stringify(run));
+                return;
+              }
+              await new Promise(resolve => setTimeout(resolve, 15000));
+            }
+            throw new Error('Release run did not finish within five minutes');
+      - name: Download release plan from the triggering run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-plan-dist-manifest
+          path: release-plan
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+      - name: Verify stable tag, source commit, and GitHub release
+        id: release
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { verifyRelease } = require('./.github/scripts/verify-release.cjs');
+            const release = await verifyRelease({
+              run: JSON.parse(fs.readFileSync('release-run.json', 'utf8')),
+              manifest: JSON.parse(fs.readFileSync('release-plan/plan-dist-manifest.json', 'utf8')),
+              repository: process.env.GITHUB_REPOSITORY,
+              defaultBranch: context.payload.repository.default_branch,
+              github,
+            });
+            core.setOutput('publish', release !== null);
+            if (release) {
+              core.setOutput('sha', release.sha);
+              core.setOutput('version', release.version);
+            }
+
+  crates:
+    name: Publish crates.io (OIDC)
+    needs: verify
+    if: needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish verified crate without rerunning build scripts
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --no-verify
 
   pypi:
-    name: Publish PyPI
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    name: Publish PyPI (OIDC)
+    needs: verify
+    if: needs.verify.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/swarmtop
+    permissions:
+      actions: read
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: pypi-*
           path: dist
           merge-multiple: true
-      - name: Check PyPI credentials
-        env:
-          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          test -n "$PYPI_API_TOKEN" || { echo "::error::Configure the PYPI_API_TOKEN repository secret"; exit 1; }
-      - name: Publish Python distributions
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+      - name: Publish using trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
   npm:
-    name: Publish npm
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    name: Publish npm (OIDC)
+    needs: verify
+    if: needs.verify.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: artifacts-*
+          name: artifacts-build-global
           path: dist
-          merge-multiple: true
-      - uses: actions/setup-node@v4
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
           registry-url: https://registry.npmjs.org
-      - name: Publish generated npm package
+          package-manager-cache: false
+      - name: Ensure npm supports trusted publishing
+        run: npm install --global --ignore-scripts npm@11
+      - name: Publish using trusted publishing
+        run: npm publish --access public --provenance --ignore-scripts dist/swarmtop-npm-package.tar.gz
+
+  homebrew:
+    name: Publish Homebrew (GitHub App)
+    needs: verify
+    if: needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: homebrew
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-build-global
+          path: dist
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+      - name: Create tap-scoped installation token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.HOMEBREW_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: jafreck
+          repositories: homebrew-tap
+          permission-contents: write
+      - name: Update formula without executing artifact code
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          test -n "$NODE_AUTH_TOKEN" || { echo "::error::Configure the NPM_TOKEN repository secret"; exit 1; }
-          npm publish --access public --provenance dist/swarmtop-npm-package.tar.gz
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const fs = require('node:fs');
+            const content = fs.readFileSync('dist/swarmtop.rb').toString('base64');
+            const target = { owner: 'jafreck', repo: 'homebrew-tap', path: 'Formula/swarmtop.rb' };
+            let sha;
+            try {
+              const { data } = await github.rest.repos.getContent(target);
+              if (data.type !== 'file') throw new Error('Formula path is not a file');
+              if (data.content.replace(/\s/g, '') === content) {
+                core.info('Formula is already current');
+                return;
+              }
+              sha = data.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.repos.createOrUpdateFileContents({
+              ...target,
+              sha,
+              message: `swarmtop ${process.env.RELEASE_VERSION}`,
+              content,
+            });

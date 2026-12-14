@@ -1,0 +1,31 @@
+name: Dispatch registry publishing
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'jafreck/swarmtop' &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/') &&
+      !fromJson(inputs.plan).announcement_is_prerelease
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch the top-level publisher
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              ...context.repo,
+              workflow_id: 'publish-registries.yml',
+              ref: context.payload.repository.default_branch,
+              inputs: { 'release-run-id': String(context.runId) },
+            });
