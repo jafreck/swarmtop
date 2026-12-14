@@ -8,13 +8,13 @@ use crate::theme::{THEME_NAMES, Theme};
 use crate::ui::state::{ActiveModal, UiState};
 use crate::ui::widgets::notch_block;
 
-pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, state: &UiState, theme: &Theme) {
-    match &state.modal {
+pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut UiState, theme: &Theme) {
+    match state.modal.clone() {
         ActiveModal::None => {}
         ActiveModal::View => render_view_modal(frame, area, state, theme),
-        ActiveModal::Theme { cursor, .. } => render_theme_modal(frame, area, *cursor, theme),
-        ActiveModal::Config { cursor } => render_config_modal(frame, area, state, *cursor, theme),
-        ActiveModal::Help => render_help_modal(frame, area, theme),
+        ActiveModal::Theme { cursor, .. } => render_theme_modal(frame, area, cursor, theme),
+        ActiveModal::Config { cursor } => render_config_modal(frame, area, state, cursor, theme),
+        ActiveModal::Help => render_help_modal(frame, area, state, theme),
         ActiveModal::ConfirmKillSession {
             pid,
             project_name,
@@ -23,13 +23,13 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, state: &UiState, theme:
         } => render_confirm_kill_session(
             frame,
             area,
-            *pid,
-            project_name,
-            *shared_session_count,
+            pid,
+            &project_name,
+            shared_session_count,
             theme,
         ),
         ActiveModal::ConfirmKillOrphans { count } => {
-            render_confirm_kill_orphans(frame, area, *count, theme)
+            render_confirm_kill_orphans(frame, area, count, theme)
         }
     }
 }
@@ -146,28 +146,22 @@ fn render_config_modal(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
+    let is_enabled = |id: &str| {
+        !state
+            .hidden_agents
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(id))
+    };
     let rows = [
         ("Waiting-for-Approval Bell + OSC 9", state.bell_enabled),
         (
             "Hide codex mcp-server in Sessions",
             state.hide_mcp_in_sessions,
         ),
-        (
-            "Enable Claude Code (CC)",
-            !state.hidden_agents.iter().any(|a| a == "claude"),
-        ),
-        (
-            "Enable Codex (CX)",
-            !state.hidden_agents.iter().any(|a| a == "codex"),
-        ),
-        (
-            "Enable OpenCode (OC)",
-            !state.hidden_agents.iter().any(|a| a == "opencode"),
-        ),
-        (
-            "Enable GitHub Copilot CLI (GH)",
-            !state.hidden_agents.iter().any(|a| a == "copilot"),
-        ),
+        ("Enable Claude Code (CC)", is_enabled("claude")),
+        ("Enable Codex (CX)", is_enabled("codex")),
+        ("Enable OpenCode (OC)", is_enabled("opencode")),
+        ("Enable GitHub Copilot (GH)", is_enabled("copilot")),
         (
             "Hide completed subagents (d)",
             state.hide_completed_subagents,
@@ -206,43 +200,107 @@ fn render_config_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+fn render_help_modal(frame: &mut Frame<'_>, area: Rect, state: &mut UiState, theme: &Theme) {
     let rect = centered_rect(78, 23, area);
     frame.render_widget(Clear, rect);
-    let block = notch_block(None, "help & legend", true, theme);
+
+    let narrow = rect.width < 72;
+    let lines = if narrow {
+        vec![
+            Line::from(Span::styled(
+                " CC=Claude CX=Codex OC=OpenCode GH=Copilot (a=App i=IDE)",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                " ● Active  🔔 Approval  ◐ Wait  ⊘ Limit  ✖ Err",
+                Style::default().fg(theme.fg),
+            )),
+            Line::from(""),
+            Line::from("  ↑/↓ or j/k    Select agent row"),
+            Line::from("  Home/g End/G  First / last row"),
+            Line::from("  Enter         Jump to parent terminal"),
+            Line::from("  b             Jump to last approval"),
+            Line::from("  /             Filter sessions (Esc clears)"),
+            Line::from("  s             Cycle sort column"),
+            Line::from("  T / d         Toggle tree / hide done subagents"),
+            Line::from("  p / 8         Toggle Tool-Call Peek"),
+            Line::from("  l / f         Timeline/Chat / File audit"),
+            Line::from("  PgUp/Dn [/]   Scroll detail pane"),
+            Line::from("  1-7 / v       Toggle panels / View dialog"),
+            Line::from("  t / c         Theme / Config"),
+            Line::from("  r / F5        Force refresh"),
+            Line::from("  x / X         Kill session / orphan ports"),
+            Line::from("  W / U / S     Narrow tabs (+/- zoom)"),
+            Line::from("  ? / F1        Help · Esc/q close"),
+            Line::from("  q / F10 / ^C  Quit"),
+            Line::from(""),
+            Line::from(Span::styled(
+                " 100% offline: bundled genai-prices & SQLite.",
+                Style::default().fg(theme.ok),
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                " Badges: CC=Claude  CCa=App  CCi=IDE  CX=Codex  OC=OpenCode  GH/GHi=Copilot",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                " Status: ● Active  🔔 WaitingForApproval  ◐ Waiting  ⊘ RateLimit  ✖ Error",
+                Style::default().fg(theme.fg),
+            )),
+            Line::from(""),
+            Line::from("  ↑/↓ or j/k    Select agent row       Enter   Jump to parent terminal"),
+            Line::from("  Home/g End/G  First / last row       PgUp/Dn Scroll detail pane"),
+            Line::from("  b             Jump to last approval   /      Filter sessions"),
+            Line::from("  s             Cycle sort column       T      Toggle subagent tree"),
+            Line::from("  d             Hide/show completed subagents (saved)"),
+            Line::from("  p / 8         Toggle Tool-Call Peek   l / f  Timeline / File audit"),
+            Line::from("  [ / ]         Scroll detail pane      1-7    Toggle panels"),
+            Line::from("  v / t / c     View / Theme / Config   r/F5   Force refresh"),
+            Line::from("  x / X         Kill session / orphans  W/U/S  Narrow mode tabs"),
+            Line::from("  ? / F1        Help                    q/F10/Ctrl-C  Quit"),
+            Line::from("  Esc / q       Close modal             Enter  Default No on kill"),
+            Line::from(""),
+            Line::from(Span::styled(
+                " Zero-network guarantee: 100% offline, bundled genai-prices & SQLite.",
+                Style::default().fg(theme.ok),
+            )),
+        ]
+    };
+
+    let inner_w = rect.width.saturating_sub(2).max(1) as usize;
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    let total_lines: usize = lines
+        .iter()
+        .map(|l| {
+            let lw = l.width();
+            if lw == 0 { 1 } else { lw.div_ceil(inner_w) }
+        })
+        .sum();
+    let max_scroll = total_lines.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+    state.help_max_scroll = max_scroll;
+    state.help_scroll = state.help_scroll.min(max_scroll);
+
+    let title = if max_scroll > 0 {
+        "help & legend (↑↓ scroll · Esc/q close)"
+    } else {
+        "help & legend"
+    };
+    let block = notch_block(None, title, true, theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let lines = vec![
-        Line::from(Span::styled(
-            " Badges: CC=Claude  CCa=App  CCi=IDE  CX=Codex  OC=OpenCode  GH=Copilot",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            " Status: ● Active  🔔 WaitingForApproval  ◐ Waiting  ⊘ RateLimit  ✖ Error",
-            Style::default().fg(theme.fg),
-        )),
-        Line::from(""),
-        Line::from("  ↑/↓ or j/k    Select agent row       Enter   Jump to parent terminal"),
-        Line::from("  Home/g End/G  First / last row       PgUp/Dn Scroll detail pane"),
-        Line::from("  b             Jump to last approval   /      Filter sessions"),
-        Line::from("  s             Cycle sort column       T      Toggle subagent tree"),
-        Line::from("  d             Hide/show completed subagents (saved)"),
-        Line::from("  p / 8         Toggle Tool-Call Peek   l / f  Timeline / File audit"),
-        Line::from("  [ / ]         Scroll detail pane      1-7    Toggle panels"),
-        Line::from("  v / t / c     View / Theme / Config   r/F5   Force refresh"),
-        Line::from("  x / X         Kill session / orphans  W/U/S  Narrow mode tabs"),
-        Line::from("  ? / F1        Help                    q/F10/Ctrl-C  Quit"),
-        Line::from("  Esc / q       Close modal             Enter  Default No on kill"),
-        Line::from(""),
-        Line::from(Span::styled(
-            " Zero-network guarantee: 100% offline, bundled genai-prices & SQLite.",
-            Style::default().fg(theme.ok),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((state.help_scroll, 0)),
+        inner,
+    );
 }
 
 fn render_confirm_kill_session(

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -16,7 +16,13 @@ use crate::ui::widgets::{
 };
 
 /// Panel 1: Context Window fill, compaction badges, and braille context evolution.
-pub fn render_context_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, theme: &Theme) {
+pub fn render_context_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snap: &Snapshot,
+    loading: bool,
+    theme: &Theme,
+) {
     let block = notch_block(Some(1), "context", false, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -27,7 +33,11 @@ pub fn render_context_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, 
     if snap.sessions.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " No live agent sessions",
+                if loading {
+                    " Discovering live agent sessions…"
+                } else {
+                    " No live agent sessions"
+                },
                 Style::default().fg(theme.muted),
             ))),
             inner,
@@ -100,7 +110,11 @@ pub fn render_quota_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, th
                 Style::default().fg(theme.muted),
             )),
             Line::from(Span::styled(
-                " Run `swarmtop --setup` for Claude.",
+                if inner.width < 28 {
+                    " Run: swarmtop --setup"
+                } else {
+                    " Run `swarmtop --setup` for Claude."
+                },
                 Style::default().fg(theme.muted),
             )),
         ]);
@@ -188,14 +202,16 @@ pub fn render_tokens_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, t
         ),
     ]));
 
+    let burn_unit = if inner.width < 24 { "/h" } else { "/hr" };
+    let spend_label = if inner.width < 24 { "USD " } else { "Spend " };
     lines.push(Line::from(vec![
-        Span::styled("Spend ", Style::default().fg(theme.muted)),
+        Span::styled(spend_label, Style::default().fg(theme.muted)),
         Span::styled(
             format_usd(agg.total_cost_usd),
             Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" · {}/hr", format_usd(agg.burn_rate_usd_per_hour)),
+            format!(" · {}{burn_unit}", format_usd(agg.burn_rate_usd_per_hour)),
             Style::default().fg(theme.muted),
         ),
     ]));
@@ -203,24 +219,15 @@ pub fn render_tokens_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, t
     lines.push(Line::from(vec![
         Span::styled("Cache ", Style::default().fg(theme.muted)),
         Span::styled(
-            format!("-{} saved", format_usd(agg.total_cache_savings_usd)),
+            format!("{} saved", format_usd(agg.total_cache_savings_usd)),
             Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
         ),
     ]));
 
-    // Multi-row braille graph of combined token history if space allows
+    // Multi-row braille graph of right-aligned per-step token activity deltas
     let remaining_rows = (inner.height as usize).saturating_sub(lines.len());
     if remaining_rows >= 2 {
-        let mut combined: Vec<u64> = Vec::new();
-        for s in &snap.sessions {
-            for (i, &v) in s.token_history.iter().enumerate() {
-                if i < combined.len() {
-                    combined[i] = combined[i].saturating_add(v);
-                } else {
-                    combined.push(v);
-                }
-            }
-        }
+        let combined = combined_token_activity_series(snap);
         if !combined.is_empty() {
             let graph_rows = remaining_rows.min(3);
             lines.extend(multi_row_braille_graph(
@@ -233,6 +240,42 @@ pub fn render_tokens_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, t
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Build a right-aligned per-step token activity series from cumulative session histories
+/// so established multi-million-token sessions show actual activity waves instead of solid blocks.
+fn combined_token_activity_series(snap: &Snapshot) -> Vec<u64> {
+    let mut per_session: Vec<Vec<u64>> = Vec::new();
+    let mut max_len = 0usize;
+
+    for s in &snap.sessions {
+        if s.token_history.is_empty() {
+            continue;
+        }
+        let series: Vec<u64> = if s.token_history.len() >= 2 {
+            s.token_history
+                .windows(2)
+                .map(|w| w[1].saturating_sub(w[0]))
+                .collect()
+        } else {
+            s.token_history.clone()
+        };
+        max_len = max_len.max(series.len());
+        per_session.push(series);
+    }
+
+    if max_len == 0 {
+        return Vec::new();
+    }
+
+    let mut combined = vec![0u64; max_len];
+    for series in per_session {
+        let offset = max_len - series.len();
+        for (i, v) in series.into_iter().enumerate() {
+            combined[offset + i] = combined[offset + i].saturating_add(v);
+        }
+    }
+    combined
 }
 
 /// Panel 4: Per-project async git branch & dirty/added/modified summary.
@@ -274,10 +317,25 @@ pub fn render_projects_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot,
     }
 
     let mut lines = Vec::new();
-    let max_name = (inner.width as usize / 2).clamp(8, 18);
+    let w = inner.width as usize;
+    let max_name = if w < 26 {
+        (w / 3).clamp(6, 10)
+    } else {
+        (w / 2).clamp(8, 18)
+    };
     for (name, (count, branch, dirty, added, modified)) in
         by_proj.into_iter().take(inner.height as usize)
     {
+        let status_str = if dirty {
+            format!(" +{added} ~{modified}")
+        } else {
+            " ✓".to_string()
+        };
+        let count_str = format!(" ({count}) ");
+        let branch_budget = w
+            .saturating_sub(max_name + count_str.len() + status_str.len())
+            .min(16);
+
         let mut spans = vec![
             Span::styled(
                 format!(
@@ -287,21 +345,20 @@ pub fn render_projects_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot,
                 ),
                 Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" ({count}) "), Style::default().fg(theme.muted)),
+            Span::styled(count_str, Style::default().fg(theme.muted)),
         ];
-        if let Some(b) = branch {
+        if branch_budget >= 3
+            && let Some(b) = branch
+        {
             spans.push(Span::styled(
-                truncate_display_width(&b, 16),
+                truncate_display_width(&b, branch_budget),
                 Style::default().fg(theme.accent),
             ));
         }
         if dirty {
-            spans.push(Span::styled(
-                format!(" +{added} ~{modified}"),
-                Style::default().fg(theme.warn),
-            ));
+            spans.push(Span::styled(status_str, Style::default().fg(theme.warn)));
         } else {
-            spans.push(Span::styled(" ✓", Style::default().fg(theme.ok)));
+            spans.push(Span::styled(status_str, Style::default().fg(theme.ok)));
         }
         lines.push(Line::from(spans));
     }
@@ -340,9 +397,10 @@ pub fn render_ports_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, th
         }
     }
 
+    let mut seen_port_pids: HashSet<u32> = HashSet::new();
     for s in &snap.sessions {
         for c in &s.children {
-            if !c.listening_ports.is_empty() {
+            if !c.listening_ports.is_empty() && seen_port_pids.insert(c.pid) {
                 let pstr = c
                     .listening_ports
                     .iter()
@@ -368,9 +426,13 @@ pub fn render_ports_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, th
     }
 
     if lines.is_empty() {
-        // Show top child processes if no listening ports
+        // Show top deduplicated child processes if no listening ports
+        let mut seen_child_pids: HashSet<u32> = HashSet::new();
         for s in &snap.sessions {
-            for c in s.children.iter().take(2) {
+            for c in s.children.iter().take(4) {
+                if !seen_child_pids.insert(c.pid) {
+                    continue;
+                }
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("{:>6} ", format_bytes(c.mem_bytes)),
@@ -390,7 +452,7 @@ pub fn render_ports_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, th
 
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            " No active ports or child procs",
+            " No ports or children",
             Style::default().fg(theme.muted),
         )));
     }
@@ -411,7 +473,7 @@ pub fn render_mcp_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, them
     if snap.mcp_servers.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " No MCP servers discovered",
+                " No MCP servers",
                 Style::default().fg(theme.muted),
             ))),
             inner,

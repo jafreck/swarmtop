@@ -258,13 +258,30 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
-/// Format USD currency compactly (`$0.04`, `$1.82`, `$42.50`).
+/// Format USD currency compactly (`$0.04`, `$1.82`, `$42.50`), normalizing `-0.0`.
 pub fn format_usd(usd: f64) -> String {
-    if usd < 0.01 && usd > 0.0 {
-        format!("${usd:.4}")
+    let clean = if !usd.is_finite() || usd.abs() < 1e-12 {
+        0.0
     } else {
-        format!("${usd:.2}")
+        usd
+    };
+    if clean < 0.0 {
+        let abs = -clean;
+        if abs < 0.01 {
+            format!("-${abs:.4}")
+        } else {
+            format!("-${abs:.2}")
+        }
+    } else if clean < 0.01 && clean > 0.0 {
+        format!("${clean:.4}")
+    } else {
+        format!("${clean:.2}")
     }
+}
+
+/// Format a duration in milliseconds into compact human-readable form (`4s`, `41m`, `2h15m`, `3d`).
+pub fn format_duration_ms(duration_ms: u64) -> String {
+    format_age(duration_ms, 0)
 }
 
 /// Format elapsed milliseconds into human-readable age (`12s`, `4m`, `2h15m`, `3d`).

@@ -1,4 +1,7 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
 
 use crate::config::{AppConfig, PanelVisibility};
@@ -139,6 +142,13 @@ pub struct UiState {
     pub narrow_tab: NarrowTab,
     pub narrow_zoom: i8,
     pub peek_scroll: u16,
+    pub peek_max_scroll: u16,
+    pub help_scroll: u16,
+    pub help_max_scroll: u16,
+    pub has_collected: bool,
+    pub sessions_table_inner: Rect,
+    pub detail_pane_rect: Rect,
+    pub narrow_tab_bar_rect: Rect,
     pub modal: ActiveModal,
     pub panels: PanelVisibility,
     pub theme_name: String,
@@ -167,6 +177,13 @@ impl UiState {
             narrow_tab: NarrowTab::Work,
             narrow_zoom: 0,
             peek_scroll: 0,
+            peek_max_scroll: u16::MAX,
+            help_scroll: 0,
+            help_max_scroll: u16::MAX,
+            has_collected: false,
+            sessions_table_inner: Rect::default(),
+            detail_pane_rect: Rect::default(),
+            narrow_tab_bar_rect: Rect::default(),
             modal: ActiveModal::None,
             panels: cfg.panels.clone(),
             theme_name: theme_override
@@ -197,6 +214,13 @@ impl UiState {
             .sessions
             .iter()
             .filter(|s| {
+                if self
+                    .hidden_agents
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&s.provider))
+                {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
@@ -210,27 +234,44 @@ impl UiState {
             })
             .collect();
 
+        let tiebreak = |a: &&AgentSession, b: &&AgentSession| {
+            b.last_activity_ms
+                .cmp(&a.last_activity_ms)
+                .then_with(|| a.pid.cmp(&b.pid))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        };
+
         match self.sort {
             SortColumn::StatusRecent => list.sort_by(|a, b| {
                 a.status
                     .sort_rank()
                     .cmp(&b.status.sort_rank())
-                    .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
-                    .then_with(|| a.pid.cmp(&b.pid))
+                    .then_with(|| tiebreak(a, b))
             }),
             SortColumn::CostDesc => list.sort_by(|a, b| {
                 b.cost
                     .total_usd
                     .partial_cmp(&a.cost.total_usd)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| tiebreak(a, b))
             }),
-            SortColumn::MemoryDesc => list.sort_by_key(|a| std::cmp::Reverse(a.memory.tree_bytes)),
+            SortColumn::MemoryDesc => list.sort_by(|a, b| {
+                b.memory
+                    .tree_bytes
+                    .cmp(&a.memory.tree_bytes)
+                    .then_with(|| tiebreak(a, b))
+            }),
             SortColumn::ContextDesc => list.sort_by(|a, b| {
                 b.context_percent
                     .partial_cmp(&a.context_percent)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| tiebreak(a, b))
             }),
-            SortColumn::TokensDesc => list.sort_by_key(|a| std::cmp::Reverse(a.total_tokens())),
+            SortColumn::TokensDesc => list.sort_by(|a, b| {
+                b.total_tokens()
+                    .cmp(&a.total_tokens())
+                    .then_with(|| tiebreak(a, b))
+            }),
         }
         list
     }
@@ -359,6 +400,7 @@ impl UiState {
                     self.filter_editing = false;
                     self.filter_text.clear();
                     self.selected = 0;
+                    self.peek_scroll = 0;
                 }
                 KeyCode::Enter => {
                     self.filter_editing = false;
@@ -366,10 +408,12 @@ impl UiState {
                 KeyCode::Backspace => {
                     self.filter_text.pop();
                     self.selected = 0;
+                    self.peek_scroll = 0;
                 }
                 KeyCode::Char(c) if !c.is_control() => {
                     self.filter_text.push(c);
                     self.selected = 0;
+                    self.peek_scroll = 0;
                 }
                 _ => {}
             }
@@ -379,11 +423,32 @@ impl UiState {
         // Handle modal dialogs
         match self.modal.clone() {
             ActiveModal::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) | KeyCode::Char('q')
-                ) {
-                    self.modal = ActiveModal::None;
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) | KeyCode::Char('q') => {
+                        self.modal = ActiveModal::None;
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.help_scroll =
+                            self.help_scroll.saturating_add(1).min(self.help_max_scroll);
+                    }
+                    KeyCode::PageUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(5);
+                    }
+                    KeyCode::PageDown => {
+                        self.help_scroll =
+                            self.help_scroll.saturating_add(5).min(self.help_max_scroll);
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        self.help_scroll = self.help_max_scroll;
+                    }
+                    _ => {}
                 }
                 return UiAction::None;
             }
@@ -469,13 +534,30 @@ impl UiState {
                         self.modal = ActiveModal::Config { cursor: 6 };
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
+                        let previous = self.selected_row(snap);
                         match cursor {
                             0 => self.bell_enabled = !self.bell_enabled,
                             1 => self.hide_mcp_in_sessions = !self.hide_mcp_in_sessions,
-                            2 => toggle_hidden_agent(&mut self.hidden_agents, "claude"),
-                            3 => toggle_hidden_agent(&mut self.hidden_agents, "codex"),
-                            4 => toggle_hidden_agent(&mut self.hidden_agents, "opencode"),
-                            5 => toggle_hidden_agent(&mut self.hidden_agents, "copilot"),
+                            2 => {
+                                toggle_hidden_agent(&mut self.hidden_agents, "claude");
+                                self.reconcile_selection(snap, previous);
+                                self.peek_scroll = 0;
+                            }
+                            3 => {
+                                toggle_hidden_agent(&mut self.hidden_agents, "codex");
+                                self.reconcile_selection(snap, previous);
+                                self.peek_scroll = 0;
+                            }
+                            4 => {
+                                toggle_hidden_agent(&mut self.hidden_agents, "opencode");
+                                self.reconcile_selection(snap, previous);
+                                self.peek_scroll = 0;
+                            }
+                            5 => {
+                                toggle_hidden_agent(&mut self.hidden_agents, "copilot");
+                                self.reconcile_selection(snap, previous);
+                                self.peek_scroll = 0;
+                            }
                             6 => return self.toggle_completed_subagents(snap),
                             _ => {}
                         }
@@ -562,7 +644,7 @@ impl UiState {
                 self.peek_scroll = self.peek_scroll.saturating_sub(2);
             }
             KeyCode::PageDown | KeyCode::Char(']') => {
-                self.peek_scroll = self.peek_scroll.saturating_add(2);
+                self.peek_scroll = self.peek_scroll.saturating_add(2).min(self.peek_max_scroll);
             }
             KeyCode::Enter => return UiAction::JumpSelected,
             KeyCode::Char('b') => return UiAction::JumpLastBell,
@@ -573,11 +655,14 @@ impl UiState {
                 if !self.filter_text.is_empty() {
                     self.filter_text.clear();
                     self.selected = 0;
+                    self.peek_scroll = 0;
                 }
                 self.status_message = None;
             }
             KeyCode::Char('s') => {
+                let previous = self.selected_row(snap);
                 self.sort = self.sort.next();
+                self.reconcile_selection(snap, previous);
                 self.status_message = Some(format!("Sort: {}", self.sort.label()));
             }
             KeyCode::Char('T') => {
@@ -636,7 +721,10 @@ impl UiState {
                 };
             }
             KeyCode::Char('c') => self.modal = ActiveModal::Config { cursor: 0 },
-            KeyCode::Char('?') | KeyCode::F(1) => self.modal = ActiveModal::Help,
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                self.help_scroll = 0;
+                self.modal = ActiveModal::Help;
+            }
             KeyCode::Char('r') | KeyCode::F(5) => {
                 self.status_message = Some("Refreshing…".into());
                 return UiAction::ManualRefresh;
@@ -683,6 +771,121 @@ impl UiState {
             }
             KeyCode::Char('-') => {
                 self.narrow_zoom = (self.narrow_zoom - 1).max(-3);
+            }
+            _ => {}
+        }
+
+        UiAction::None
+    }
+
+    /// Handle opt-in `--mouse` click and scroll events.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, snap: &Snapshot) -> UiAction {
+        let col = mouse.column;
+        let row = mouse.row;
+        let in_rect = |r: Rect| {
+            r.width > 0
+                && r.height > 0
+                && col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+        };
+
+        match self.modal.clone() {
+            ActiveModal::Help => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(2);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.help_scroll =
+                            self.help_scroll.saturating_add(2).min(self.help_max_scroll);
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::Theme {
+                mut cursor,
+                original_theme,
+            } => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        cursor = cursor.saturating_sub(1);
+                        self.theme_name = THEME_NAMES[cursor].to_string();
+                        self.modal = ActiveModal::Theme {
+                            cursor,
+                            original_theme,
+                        };
+                    }
+                    MouseEventKind::ScrollDown => {
+                        cursor = (cursor + 1).min(THEME_NAMES.len() - 1);
+                        self.theme_name = THEME_NAMES[cursor].to_string();
+                        self.modal = ActiveModal::Theme {
+                            cursor,
+                            original_theme,
+                        };
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::Config { mut cursor } => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        cursor = cursor.saturating_sub(1);
+                        self.modal = ActiveModal::Config { cursor };
+                    }
+                    MouseEventKind::ScrollDown => {
+                        cursor = (cursor + 1).min(6);
+                        self.modal = ActiveModal::Config { cursor };
+                    }
+                    _ => {}
+                }
+                return UiAction::None;
+            }
+            ActiveModal::None => {}
+            _ => return UiAction::None,
+        }
+
+        let vis_len = self.visible_rows(snap).len();
+        self.clamp_selection(vis_len);
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if in_rect(self.detail_pane_rect) {
+                    self.peek_scroll = self.peek_scroll.saturating_sub(2);
+                } else if self.selected > 0 {
+                    self.selected = self.selected.saturating_sub(1);
+                    self.peek_scroll = 0;
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if in_rect(self.detail_pane_rect) {
+                    self.peek_scroll = self.peek_scroll.saturating_add(2).min(self.peek_max_scroll);
+                } else if vis_len > 0 && self.selected + 1 < vis_len {
+                    self.selected += 1;
+                    self.peek_scroll = 0;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if in_rect(self.narrow_tab_bar_rect) {
+                    let rel_x = col.saturating_sub(self.narrow_tab_bar_rect.x);
+                    if rel_x < 10 {
+                        self.narrow_tab = NarrowTab::Work;
+                    } else if rel_x < 19 {
+                        self.narrow_tab = NarrowTab::Usage;
+                    } else if rel_x < 29 {
+                        self.narrow_tab = NarrowTab::System;
+                    }
+                } else if in_rect(self.sessions_table_inner) && row > self.sessions_table_inner.y {
+                    let clicked_idx = self.session_table.offset()
+                        + (row - self.sessions_table_inner.y - 1) as usize;
+                    if clicked_idx < vis_len && self.selected != clicked_idx {
+                        self.selected = clicked_idx;
+                        self.peek_scroll = 0;
+                    }
+                }
             }
             _ => {}
         }

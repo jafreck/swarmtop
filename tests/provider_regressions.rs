@@ -759,3 +759,226 @@ fn copilot_cli_lock_events_and_inclusive_input_tokens_db() {
             .any(|f| f.path == "src/provider/copilot.rs")
     );
 }
+
+#[test]
+fn copilot_runtime_ide_idle_status_shared_pid_compaction_and_host_tools() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join(".copilot");
+    let state_dir = root.join("session-state");
+
+    // Session 1: idle VS Code SDK session with compaction, host-handled external_tool, and resolved ask_user
+    let sid1 = "sess-ide-1";
+    let dir1 = state_dir.join(sid1);
+    fs::create_dir_all(&dir1).unwrap();
+    fs::write(dir1.join("inuse.57369.lock"), "57369\n").unwrap();
+    let ev1 = [
+        r#"{"type":"session.start","timestamp":"2026-12-14T10:00:00Z","data":{"sessionId":"sess-ide-1","selectedModel":"gemini-4-neon","context":{"cwd":"/repo/app","branch":"main"}}}"#,
+        r#"{"type":"user.message","timestamp":"2026-12-14T10:00:01Z","data":{"content":"Check bugs"}}"#,
+        r#"{"type":"external_tool.requested","timestamp":"2026-12-14T10:00:02Z","data":{"toolCallId":"ext-1","toolName":"rename_chat","hasHandler":true,"arguments":{"title":"Check bugs"}}}"#,
+        r#"{"type":"external_tool.completed","timestamp":"2026-12-14T10:00:03Z","data":{"toolCallId":"ext-1","success":true}}"#,
+        r#"{"type":"session.compaction_complete","timestamp":"2026-12-14T10:00:04Z","data":{"success":true}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-12-14T10:00:05Z","data":{"turnId":"1"}}"#,
+    ];
+    fs::write(dir1.join("events.jsonl"), ev1.join("\n") + "\n").unwrap();
+
+    // Session 2: shared same PID 57369, currently waiting on ask_user after shutdown+resume
+    let sid2 = "sess-ide-2";
+    let dir2 = state_dir.join(sid2);
+    fs::create_dir_all(&dir2).unwrap();
+    fs::write(dir2.join("inuse.57369.lock"), "57369\n").unwrap();
+    let ev2 = [
+        r#"{"type":"session.start","timestamp":"2026-12-14T10:00:00Z","data":{"sessionId":"sess-ide-2","selectedModel":"gemini-4-neon","context":{"cwd":"/repo/app2"}}}"#,
+        r#"{"type":"session.shutdown","timestamp":"2026-12-14T10:01:00Z","data":{}}"#,
+        r#"{"type":"session.resume","timestamp":"2026-12-14T10:02:00Z","data":{}}"#,
+        r#"{"type":"tool.execution_start","timestamp":"2026-12-14T10:02:05Z","data":{"toolCallId":"ask-1","toolName":"ask_user","arguments":{"message":"Proceed with deploy?"}}}"#,
+    ];
+    fs::write(dir2.join("events.jsonl"), ev2.join("\n") + "\n").unwrap();
+
+    // Session 3: empty lock-only ghost dir (no events.jsonl, no DB row) -> must be skipped!
+    let dir_empty = state_dir.join("sess-empty-ghost");
+    fs::create_dir_all(&dir_empty).unwrap();
+    fs::write(dir_empty.join("inuse.57369.lock"), "57369\n").unwrap();
+
+    // VS Code copilot-runtime PID 57369 WITH a running child process (must NOT force idle sessions to Executing!)
+    let procs = ProcessTable::from_processes(vec![
+        make_proc(
+            57369,
+            1,
+            "copilot-runtime",
+            "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules/@microsoft/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+            "copilot-runtime --stdio",
+            "/",
+        ),
+        make_proc(
+            57400,
+            57369,
+            "node",
+            "/usr/bin/node",
+            "node dev-server",
+            "/repo/app",
+        ),
+    ]);
+    let ctx = ProviderContext {
+        procs: &procs,
+        now_ms: 1_765_706_600_000,
+        hide_mcp_in_sessions: true,
+    };
+
+    let mut provider = CopilotProvider::with_root(root);
+    assert!(provider.matches_process(procs.get(57369).unwrap()));
+
+    let out = provider.collect(&ctx);
+    assert_eq!(
+        out.sessions.len(),
+        2,
+        "Ghost empty lock dir must be skipped"
+    );
+
+    let s1 = out.sessions.iter().find(|s| s.session_id == sid1).unwrap();
+    let s2 = out.sessions.iter().find(|s| s.session_id == sid2).unwrap();
+
+    assert_eq!(s1.launch_surface, LaunchSurface::Ide);
+    assert_eq!(s1.display_badge(), "GHi");
+    assert_eq!(
+        s1.status,
+        SessionStatus::Waiting,
+        "Idle Copilot session with host child procs must not be stuck in Executing"
+    );
+    assert!(s1.pending_approval.is_none());
+    assert_eq!(s1.compaction_count, 1);
+
+    assert_eq!(s2.status, SessionStatus::WaitingForApproval);
+    assert!(
+        s2.pending_approval
+            .as_ref()
+            .is_some_and(|p| p.arg_preview.contains("Proceed with deploy?"))
+    );
+
+    // Exactly one session owns the shared host process tree
+    let owners = out.sessions.iter().filter(|s| s.owns_process_tree).count();
+    assert_eq!(owners, 1);
+}
+
+#[test]
+fn tree_mem_preserves_listening_ports_orphan_drop_provider_and_bell_clearing() {
+    use swarmtop::collector::ports::OrphanPortTracker;
+    use swarmtop::demo::build_demo_snapshot;
+    use swarmtop::format_once_table;
+    use swarmtop::model::{ListeningPort, MemoryMetricKind, Snapshot};
+    use swarmtop::notify_bell::ApprovalBellTracker;
+    use swarmtop::sys::sanitize::{format_duration_ms, format_usd};
+    use swarmtop::sys::{ProcessInspector, TreeMemAllocator};
+
+    // 1. format_usd(-0.0) and format_once_table formatting
+    assert_eq!(format_usd(-0.0), "$0.00");
+    assert_eq!(format_usd(0.0), "$0.00");
+    assert_eq!(format_duration_ms(2_497_000), "41m");
+    let empty_table = format_once_table(&Snapshot::empty(2000));
+    assert!(!empty_table.contains("$-0.00"));
+    assert!(empty_table.contains("Cache saved $0.00"));
+
+    // 2. TreeMemAllocator preserves low-RAM listening-port child beyond 32-child cap
+    struct DummyInspector;
+    impl ProcessInspector for DummyInspector {
+        fn snapshot_processes(&mut self) -> ProcessTable {
+            ProcessTable::default()
+        }
+        fn read_precise_mem(&mut self, _pid: u32) -> Option<(u64, u64, MemoryMetricKind)> {
+            None
+        }
+        fn open_files_for_pids(&self, _pids: &[u32], _suffix: &str) -> HashMap<u32, Vec<PathBuf>> {
+            HashMap::new()
+        }
+        fn listening_tcp_ports(
+            &self,
+            _target_pids: Option<&std::collections::HashSet<u32>>,
+        ) -> Vec<ListeningPort> {
+            Vec::new()
+        }
+        fn kill_pid(
+            &mut self,
+            _pid: u32,
+            _expected_start_ms: u64,
+            _table: &ProcessTable,
+        ) -> Result<(), swarmtop::error::SysError> {
+            Ok(())
+        }
+        fn memory_metric_capability(&self) -> MemoryMetricKind {
+            MemoryMetricKind::RssFallback
+        }
+    }
+
+    let mut plist = vec![make_proc(100, 1, "copilot", "/bin/copilot", "copilot", "/")];
+    for i in 0..36u32 {
+        let mut p = make_proc(200 + i, 100, "worker", "/bin/worker", "worker", "/");
+        p.rss_bytes = (100 + i as u64) * 1024 * 1024;
+        plist.push(p);
+    }
+    let mut low_ram_server = make_proc(999, 100, "node", "/bin/node", "node server", "/");
+    low_ram_server.rss_bytes = 1024;
+    plist.push(low_ram_server);
+
+    let table = ProcessTable::from_processes(plist);
+    let mut ports_by_pid = HashMap::new();
+    ports_by_pid.insert(999u32, vec![4173u16]);
+
+    let mut alloc = TreeMemAllocator::new();
+    let mut insp = DummyInspector;
+    let (_stats, children, _pids) =
+        alloc.compute_session_tree(100, &table, &mut insp, &ports_by_pid);
+    assert_eq!(children.len(), 32);
+    assert!(
+        children
+            .iter()
+            .any(|c| c.pid == 999 && c.listening_ports == vec![4173]),
+        "Listening-port child must not be truncated out by RAM cap"
+    );
+
+    // 3. OrphanPortTracker::drop_provider prevents false orphans when hiding a provider
+    let mut snap = build_demo_snapshot(2000);
+    snap.sessions.truncate(1);
+    snap.sessions[0].provider = "copilot".into();
+    snap.sessions[0].pid = 100;
+    let mut tree_map = HashMap::new();
+    tree_map.insert(
+        ("copilot".to_string(), snap.sessions[0].session_id.clone()),
+        vec![100, 999],
+    );
+    let live_ports = vec![ListeningPort {
+        port: 4173,
+        pid: 999,
+        bind_addr: "127.0.0.1".into(),
+        command: "node".into(),
+    }];
+    let mut tracker = OrphanPortTracker::new();
+    assert!(
+        tracker
+            .update(&snap.sessions, &tree_map, &live_ports, &table, 1000)
+            .is_empty()
+    );
+    tracker.drop_provider("copilot");
+    assert!(
+        tracker
+            .update(&[], &HashMap::new(), &live_ports, &table, 2000)
+            .is_empty(),
+        "Hiding a provider must not classify its live child ports as orphans"
+    );
+
+    // 4. ApprovalBellTracker clears resolved session and jumps to remaining waiting session
+    let mut bell = ApprovalBellTracker::new();
+    let mut bsnap = build_demo_snapshot(2000);
+    bsnap.sessions[0].status = SessionStatus::WaitingForApproval;
+    bsnap.sessions[1].status = SessionStatus::WaitingForApproval;
+    bell.observe(&bsnap);
+    assert_eq!(bell.find_session_index(&bsnap.sessions), Some(1));
+
+    // Resolve session 1 (the last_ringing target); session 0 is still waiting -> must jump to 0!
+    bsnap.sessions[1].status = SessionStatus::Executing;
+    bell.observe(&bsnap);
+    assert_eq!(bell.find_session_index(&bsnap.sessions), Some(0));
+
+    // Resolve session 0 too -> no waiting session
+    bsnap.sessions[0].status = SessionStatus::Waiting;
+    bell.observe(&bsnap);
+    assert_eq!(bell.find_session_index(&bsnap.sessions), None);
+}

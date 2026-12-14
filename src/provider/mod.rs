@@ -50,20 +50,23 @@ pub trait Provider: Send {
 pub struct ProviderRegistry;
 
 impl ProviderRegistry {
+    pub const ALL_IDS: [&'static str; 4] = ["claude", "codex", "opencode", "copilot"];
+
+    pub fn provider_by_id(id: &str, config: &AppConfig) -> Option<Box<dyn Provider>> {
+        match id {
+            "claude" => Some(Box::new(claude::ClaudeProvider::from_config(config))),
+            "codex" => Some(Box::new(codex::CodexProvider::from_env())),
+            "opencode" => Some(Box::new(opencode::OpenCodeProvider::from_env())),
+            "copilot" => Some(Box::new(copilot::CopilotProvider::from_env())),
+            _ => None,
+        }
+    }
+
     pub fn default_providers(config: &AppConfig) -> Vec<Box<dyn Provider>> {
-        let mut list: Vec<Box<dyn Provider>> = Vec::new();
-        if config.is_agent_enabled("claude") {
-            list.push(Box::new(claude::ClaudeProvider::from_config(config)));
-        }
-        if config.is_agent_enabled("codex") {
-            list.push(Box::new(codex::CodexProvider::from_env()));
-        }
-        if config.is_agent_enabled("opencode") {
-            list.push(Box::new(opencode::OpenCodeProvider::from_env()));
-        }
-        if config.is_agent_enabled("copilot") {
-            list.push(Box::new(copilot::CopilotProvider::from_env()));
-        }
-        list
+        Self::ALL_IDS
+            .iter()
+            .filter(|&&id| config.is_agent_enabled(id))
+            .filter_map(|&id| Self::provider_by_id(id, config))
+            .collect()
     }
 }

@@ -55,6 +55,16 @@ impl DynamicFsWatcher {
         }
     }
 
+    /// Add any newly enabled provider roots and watch them immediately if present.
+    pub fn add_static_roots(&mut self, roots: &[PathBuf]) {
+        for r in roots {
+            if !self.static_roots.contains(r) {
+                self.static_roots.push(r.clone());
+            }
+        }
+        self.sync_static_roots();
+    }
+
     /// Retry previously missing static roots on slow ticks.
     pub fn sync_static_roots(&mut self) {
         let Some(deb) = self.debouncer.as_mut() else {

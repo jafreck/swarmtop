@@ -103,13 +103,14 @@ pub async fn run(cli: Cli) -> Result<(), AgentTopError> {
     if cli.demo {
         let demo_snap = Arc::new(build_demo_snapshot(interval_ms));
         let (_tx, rx) = watch::channel(demo_snap);
-        run_tui(opts, rx, None, None).await
+        run_tui(opts, rx, None, None, None).await
     } else {
         let handle = spawn_collector_engine(config, interval_ms);
         run_tui(
             opts,
             handle.snap_rx,
             Some(handle.manual_refresh_tx),
+            Some(handle.config_tx),
             Some(handle.stop_tx),
         )
         .await
@@ -131,21 +132,52 @@ async fn run_json_mode(
         return Ok(());
     }
 
-    // Streaming NDJSON mode (`--json --watch`)
+    // Streaming NDJSON mode (`--json --watch`) backed by a persistent stateful collector
+    if cli.demo {
+        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = ticker.tick() => {
+                    let snap = build_demo_snapshot(interval_ms);
+                    println!("{}", serde_json::to_string(&snap)?);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let handle = spawn_collector_engine(config.clone(), interval_ms);
+    let mut snap_rx = handle.snap_rx;
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = ticker.tick() => {
-                let snap = if cli.demo {
-                    build_demo_snapshot(interval_ms)
-                } else {
-                    collect_once(config, interval_ms).await
-                };
-                println!("{}", serde_json::to_string(&snap)?);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Wait for the first real snapshot from the collector before emitting tick 0
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            let _ = handle.stop_tx.send(true);
+            return Ok(());
+        }
+        res = snap_rx.changed() => {
+            if res.is_err() {
+                return Ok(());
             }
         }
     }
+
+    // Consume the immediate initial tick so subsequent emissions are spaced by `interval_ms`.
+    ticker.tick().await;
+
+    loop {
+        let snap = snap_rx.borrow().clone();
+        println!("{}", serde_json::to_string(snap.as_ref())?);
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = ticker.tick() => {}
+        }
+    }
+    let _ = handle.stop_tx.send(true);
     Ok(())
 }
 
@@ -155,7 +187,7 @@ pub fn format_once_table(snap: &Snapshot) -> String {
     let agg = &snap.aggregate;
     let _ = writeln!(
         out,
-        "swarmtop v{} | active {}/{} | waiting_approval {} | Σ MEM {} | Spend {} ({}/hr) | Cache saved -{}",
+        "swarmtop v{} | active {}/{} | waiting_approval {} | Σ MEM {} | Spend {} ({}/hr) | Cache saved {}",
         env!("CARGO_PKG_VERSION"),
         agg.active_sessions,
         agg.total_sessions,

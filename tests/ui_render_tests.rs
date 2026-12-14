@@ -545,3 +545,130 @@ fn kill_safety_guardrails_reject_protected_and_reused_pids() {
     // Matching start_time_ms on non-protected PID passes!
     assert!(validate_kill_safety(9999, 50_000, &table).is_ok());
 }
+
+#[test]
+fn hidden_agents_mouse_scroll_timeline_sort_and_narrow_rendering() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let snap = build_demo_snapshot(2000);
+    let cfg = AppConfig {
+        hidden_agents: vec!["COPILOT".into()],
+        ..AppConfig::default()
+    };
+    let mut state = UiState::from_config(&cfg, Some("btop"), None);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // 1. Case-insensitive live hidden_agents filtering + filtered count in title
+    assert!(
+        state
+            .visible_sessions(&snap)
+            .iter()
+            .all(|s| s.provider != "copilot")
+    );
+    let rendered = render_snapshot_to_string(120, 34, "btop", &snap, &mut state);
+    assert!(rendered.contains("sessions (3/4)"));
+
+    // Config modal reflects case-insensitive hidden_agents cleanly
+    state.handle_key(press(KeyCode::Char('c')), &snap);
+    let cfg_render = render_snapshot_to_string(120, 34, "btop", &snap, &mut state);
+    assert!(cfg_render.contains("[ ] Enable GitHub Copilot (GH)"));
+    state.handle_key(press(KeyCode::Esc), &snap);
+
+    // Re-enable all agents for remaining UI checks
+    state.hidden_agents.clear();
+    state.selected = 0;
+
+    // 2. Sort cycling preserves selected session identity via reconcile_selection
+    state.handle_key(press(KeyCode::Char('T')), &snap); // collapse trees for direct session selection
+    state.selected = 2;
+    let before_id = state.selected_session(&snap).unwrap().session_id.clone();
+    state.handle_key(press(KeyCode::Char('s')), &snap);
+    assert_eq!(state.selected_session(&snap).unwrap().session_id, before_id);
+    state.handle_key(press(KeyCode::Char('T')), &snap);
+
+    // 3. Clamped peek_scroll + distinct Timeline tab + reset on filter
+    state.selected = 0;
+    let _ = render_snapshot_to_string(120, 34, "btop", &snap, &mut state);
+    for _ in 0..40 {
+        state.handle_key(press(KeyCode::Char(']')), &snap);
+    }
+    let after_scroll = render_snapshot_to_string(120, 34, "btop", &snap, &mut state);
+    assert!(state.peek_scroll <= state.peek_max_scroll);
+    assert!(after_scroll.contains("bash") || after_scroll.contains("edit"));
+
+    state.handle_key(press(KeyCode::Char('l')), &snap);
+    assert_eq!(state.detail_tab, DetailTab::Timeline);
+    let timeline_render = render_snapshot_to_string(120, 34, "btop", &snap, &mut state);
+    assert!(
+        timeline_render.contains("USER")
+            || timeline_render.contains("ASST")
+            || timeline_render.contains("FILE [")
+    );
+
+    // 4. Mouse click on table row & scroll on detail pane
+    let _ = render_snapshot_to_string(120, 34, "btop", &snap, &mut state);
+    let tbl = state.sessions_table_inner;
+    assert!(tbl.height > 2);
+    state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tbl.x + 2,
+            row: tbl.y + 2, // second visible row (index 1)
+            modifiers: KeyModifiers::NONE,
+        },
+        &snap,
+    );
+    assert_eq!(state.selected, 1);
+
+    // 5. Narrow 60x18 keeps full numeric units and scrollable Help modal reaches Quit
+    let mut narrow_state = UiState::from_config(&AppConfig::default(), Some("btop"), None);
+    let narrow_60 = render_snapshot_to_string(60, 18, "btop", &snap, &mut narrow_state);
+    assert!(
+        narrow_60.contains("520.7k"),
+        "Narrow table truncated tokens:\n{narrow_60}"
+    );
+    assert!(
+        narrow_60.contains("$1.09"),
+        "Narrow table truncated cost:\n{narrow_60}"
+    );
+    assert!(
+        narrow_60.contains("$2.71"),
+        "Narrow header clipped spend:\n{narrow_60}"
+    );
+
+    narrow_state.handle_key(press(KeyCode::Char('?')), &snap);
+    let _ = render_snapshot_to_string(60, 18, "btop", &snap, &mut narrow_state);
+    assert!(narrow_state.help_max_scroll > 0);
+    narrow_state.handle_key(press(KeyCode::End), &snap);
+    let help_bottom = render_snapshot_to_string(60, 18, "btop", &snap, &mut narrow_state);
+    assert!(
+        help_bottom.contains("Quit"),
+        "Scrolled help modal missing Quit:\n{help_bottom}"
+    );
+
+    // 6. Footer at 120 cols never clips status_message or filter
+    let mut footer_state = UiState::from_config(&AppConfig::default(), Some("btop"), None);
+    footer_state.filter_text = "ironmill".into();
+    footer_state.status_message = Some("Completed subagents hidden (d to show)".into());
+    let footer_render = render_snapshot_to_string(120, 34, "btop", &snap, &mut footer_state);
+    assert!(footer_render.contains("filter='ironmill'"));
+    assert!(footer_render.contains("Completed subagents hidden (d to show)"));
+
+    // 7. Startup loading indicator when live collector hasn't delivered first snapshot yet
+    let empty_live = Snapshot::empty(2000);
+    let mut loading_state = UiState::from_config(&AppConfig::default(), Some("btop"), None);
+    let theme = Theme::by_name("btop").unwrap();
+    let backend = TestBackend::new(120, 30);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| render_frame(f, &empty_live, &mut loading_state, &theme, false))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let mut loading_txt = String::new();
+    for y in 0..30 {
+        for x in 0..120 {
+            loading_txt.push_str(buf[(x, y)].symbol());
+        }
+        loading_txt.push('\n');
+    }
+    assert!(loading_txt.contains("Discovering live"));
+}

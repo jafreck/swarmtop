@@ -52,7 +52,7 @@ pub struct CollectorState {
     pub orphan_tracker: OrphanPortTracker,
     pub interval_ms: u64,
     pub hide_mcp_in_sessions: bool,
-    prev_active_tokens: Option<(u64, u64)>,
+    prev_session_tokens: HashMap<String, (u64, u64)>,
 }
 
 pub struct PassResult {
@@ -75,7 +75,27 @@ impl CollectorState {
             orphan_tracker: OrphanPortTracker::new(),
             interval_ms,
             hide_mcp_in_sessions: config.hide_mcp_in_sessions,
-            prev_active_tokens: None,
+            prev_session_tokens: HashMap::new(),
+        }
+    }
+
+    /// Apply live configuration changes without dropping warm tailers for still-enabled providers.
+    pub fn apply_config(&mut self, config: &AppConfig) {
+        self.hide_mcp_in_sessions = config.hide_mcp_in_sessions;
+        for &id in &ProviderRegistry::ALL_IDS {
+            if !config.is_agent_enabled(id) {
+                self.orphan_tracker.drop_provider(id);
+            }
+        }
+        self.providers.retain(|p| config.is_agent_enabled(p.id()));
+        let existing: HashSet<&'static str> = self.providers.iter().map(|p| p.id()).collect();
+        for &id in &ProviderRegistry::ALL_IDS {
+            if config.is_agent_enabled(id)
+                && !existing.contains(id)
+                && let Some(provider) = ProviderRegistry::provider_by_id(id, config)
+            {
+                self.providers.push(provider);
+            }
         }
     }
 
@@ -94,6 +114,16 @@ impl CollectorState {
 
     /// Execute one complete synchronous collection pass (called inside `spawn_blocking`).
     pub fn collect_pass(&mut self, slow: &SlowCaches, refresh_mcp: bool) -> PassResult {
+        self.collect_pass_with_options(slow, refresh_mcp, true)
+    }
+
+    /// Execute a collection pass with optional rate-tracking (`record_rates = false` for one-shot).
+    pub fn collect_pass_with_options(
+        &mut self,
+        slow: &SlowCaches,
+        refresh_mcp: bool,
+        record_rates: bool,
+    ) -> PassResult {
         let ts_ms = now_ms();
 
         // Step A: Single OS ProcessTable snapshot
@@ -107,7 +137,7 @@ impl CollectorState {
                 let mut target_pids = Vec::new();
                 for p in procs.all() {
                     let c = p.comm.to_ascii_lowercase();
-                    if c == "codex" || c == "copilot" {
+                    if c == "codex" || c == "copilot" || c == "copilot-runtime" {
                         target_pids.push(p.pid);
                     }
                 }
@@ -177,9 +207,18 @@ impl CollectorState {
 
         // Step D & E: Enrich with whole-tree memory, git, tmux, burn rate, and deduplicate aggregate RAM
         let mut session_tree_map: HashMap<(String, String), Vec<u32>> = HashMap::new();
+        let mut tree_cache_by_pid: HashMap<
+            u32,
+            (
+                crate::model::MemoryStats,
+                Vec<crate::model::ChildProcess>,
+                Vec<u32>,
+            ),
+        > = HashMap::new();
         let mut all_tree_pids_flat: HashSet<u32> = HashSet::new();
         let mut active_burn_keys: HashSet<String> = HashSet::new();
         let mut active_cwds_set: HashSet<String> = HashSet::new();
+        let mut active_token_rate_per_sec = 0.0_f64;
 
         for s in &mut all_sessions {
             if !s.cwd.is_empty() {
@@ -197,12 +236,17 @@ impl CollectorState {
 
             s.tmux = resolve_tmux_for_pid(s.pid, &procs, &slow.tmux_panes);
 
-            let (mem, children, tree_pids) = self.mem_alloc.compute_session_tree(
-                s.pid,
-                &procs,
-                self.inspector.as_mut(),
-                &ports_by_pid,
-            );
+            let (mem, children, tree_pids) = tree_cache_by_pid
+                .entry(s.pid)
+                .or_insert_with(|| {
+                    self.mem_alloc.compute_session_tree(
+                        s.pid,
+                        &procs,
+                        self.inspector.as_mut(),
+                        &ports_by_pid,
+                    )
+                })
+                .clone();
             s.memory = mem;
             s.children = children;
             for &tp in &tree_pids {
@@ -212,11 +256,28 @@ impl CollectorState {
 
             let bkey = format!("{}:{}", s.provider, s.session_id);
             active_burn_keys.insert(bkey.clone());
-            s.cost.burn_rate_usd_per_hour =
-                self.burn_tracker.record(&bkey, ts_ms, s.cost.total_usd);
+            if record_rates {
+                s.cost.burn_rate_usd_per_hour =
+                    self.burn_tracker.record(&bkey, ts_ms, s.cost.total_usd);
+
+                let billed = s.usage.active_billed_tokens();
+                if let Some(&(prev_ts, prev_tok)) = self.prev_session_tokens.get(&bkey) {
+                    let dt_secs = (ts_ms.saturating_sub(prev_ts) as f64) / 1000.0;
+                    if dt_secs > 0.1 && billed >= prev_tok {
+                        active_token_rate_per_sec += (billed - prev_tok) as f64 / dt_secs;
+                    }
+                }
+                self.prev_session_tokens.insert(bkey, (ts_ms, billed));
+            } else {
+                s.cost.burn_rate_usd_per_hour = 0.0;
+            }
         }
 
-        self.burn_tracker.retain_keys(&active_burn_keys);
+        if record_rates {
+            self.burn_tracker.retain_keys(&active_burn_keys);
+            self.prev_session_tokens
+                .retain(|k, _| active_burn_keys.contains(k));
+        }
 
         // Sort sessions cleanly: active/approval first, then newest activity
         all_sessions.sort_by(|a, b| {
@@ -247,28 +308,19 @@ impl CollectorState {
                 .deduplicated_total_bytes(&pid_slices, &procs, self.inspector.as_mut());
 
         let total_tokens: u64 = all_sessions.iter().map(|s| s.total_tokens()).sum();
-        let active_billed_sum: u64 = all_sessions
-            .iter()
-            .map(|s| s.usage.active_billed_tokens())
-            .sum();
-        let active_token_rate_per_sec = if let Some((prev_ts, prev_tok)) = self.prev_active_tokens {
-            let dt_secs = (ts_ms.saturating_sub(prev_ts) as f64) / 1000.0;
-            if dt_secs > 0.1 && active_billed_sum >= prev_tok {
-                (active_billed_sum - prev_tok) as f64 / dt_secs
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        self.prev_active_tokens = Some((ts_ms, active_billed_sum));
 
-        let total_cost_usd: f64 = all_sessions.iter().map(|s| s.cost.total_usd).sum();
-        let total_cache_savings_usd: f64 =
-            all_sessions.iter().map(|s| s.cost.cache_savings_usd).sum();
-        let global_burn_rate = self
-            .burn_tracker
-            .record("__global__", ts_ms, total_cost_usd);
+        let total_cost_usd: f64 = all_sessions
+            .iter()
+            .map(|s| s.cost.total_usd)
+            .fold(0.0_f64, |a, b| a + b);
+        let total_cache_savings_usd: f64 = all_sessions
+            .iter()
+            .map(|s| s.cost.cache_savings_usd)
+            .fold(0.0_f64, |a, b| a + b);
+        let global_burn_rate: f64 = all_sessions
+            .iter()
+            .map(|s| s.cost.burn_rate_usd_per_hour)
+            .fold(0.0_f64, |a, b| a + b);
 
         let aggregate = AggregateMetrics {
             total_sessions: all_sessions.len(),
@@ -342,6 +394,7 @@ impl CollectorState {
 pub struct CollectorHandle {
     pub snap_rx: watch::Receiver<Arc<Snapshot>>,
     pub manual_refresh_tx: mpsc::Sender<()>,
+    pub config_tx: watch::Sender<AppConfig>,
     pub stop_tx: watch::Sender<bool>,
 }
 
@@ -350,6 +403,7 @@ pub fn spawn_collector_engine(config: AppConfig, interval_ms: u64) -> CollectorH
     let initial = Arc::new(Snapshot::empty(interval_ms));
     let (snap_tx, snap_rx) = watch::channel(initial);
     let (manual_tx, mut manual_rx) = mpsc::channel::<()>(8);
+    let (config_tx, mut config_rx) = watch::channel(config.clone());
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
     tokio::spawn(async move {
@@ -389,6 +443,7 @@ pub fn spawn_collector_engine(config: AppConfig, interval_ms: u64) -> CollectorH
         loop {
             let mut do_slow = false;
             let mut is_fs_wake = false;
+            let mut pending_config: Option<AppConfig> = None;
 
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -396,6 +451,13 @@ pub fn spawn_collector_engine(config: AppConfig, interval_ms: u64) -> CollectorH
                         break;
                     }
                     continue;
+                }
+                res = config_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    pending_config = Some(config_rx.borrow().clone());
+                    do_slow = true;
                 }
                 _ = fast_timer.tick() => {}
                 _ = slow_timer.tick() => {
@@ -441,6 +503,10 @@ pub fn spawn_collector_engine(config: AppConfig, interval_ms: u64) -> CollectorH
             let Some(mut state) = state_opt.take() else {
                 break;
             };
+            if let Some(new_cfg) = pending_config {
+                state.apply_config(&new_cfg);
+                fs_watcher.add_static_roots(&state.watch_roots());
+            }
             let slow_clone = slow_caches.clone();
             let join_res = tokio::task::spawn_blocking(move || {
                 let res = state.collect_pass(&slow_clone, do_slow);
@@ -477,6 +543,7 @@ pub fn spawn_collector_engine(config: AppConfig, interval_ms: u64) -> CollectorH
     CollectorHandle {
         snap_rx,
         manual_refresh_tx: manual_tx,
+        config_tx,
         stop_tx,
     }
 }
@@ -493,10 +560,10 @@ pub async fn collect_once(config: &AppConfig, interval_ms: u64) -> Snapshot {
     }
     slow.listening_ports = ports_res;
 
-    // First pass discovers active CWDs and live Codex/Copilot PIDs
+    // First pass discovers active CWDs and live Codex/Copilot PIDs (no synthetic rate delta)
     let slow_first = slow.clone();
     let (mut state, pass1) = tokio::task::spawn_blocking(move || {
-        let r = state.collect_pass(&slow_first, true);
+        let r = state.collect_pass_with_options(&slow_first, true, false);
         (state, r)
     })
     .await
@@ -514,7 +581,7 @@ pub async fn collect_once(config: &AppConfig, interval_ms: u64) -> Snapshot {
 
     if need_second_pass {
         let (_, pass2) = tokio::task::spawn_blocking(move || {
-            let r = state.collect_pass(&slow, true);
+            let r = state.collect_pass_with_options(&slow, true, false);
             (state, r)
         })
         .await
