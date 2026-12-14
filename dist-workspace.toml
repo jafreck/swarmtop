@@ -2,9 +2,9 @@
 members = ["cargo:."]
 
 [dist]
-cargo-dist-version = "0.28.0"
-ci = "github"
-installers = ["shell", "powershell", "homebrew"]
+cargo-dist-version = "0.33.1"
+ci = ["github"]
+installers = ["shell", "powershell", "homebrew", "npm"]
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -13,5 +13,12 @@ targets = [
   "x86_64-pc-windows-msvc",
 ]
 tap = "jafreck/homebrew-tap"
-publish-jobs = ["homebrew"]
-pr-run-mode = "plan"
+publish-jobs = ["homebrew", "./publish-registries"]
+local-artifacts-jobs = ["./ci", "./build-pypi"]
+pr-run-mode = "upload"
+github-custom-job-permissions = { publish-registries = { contents = "read", id-token = "write" } }
+
+[dist.github-custom-runners]
+x86_64-apple-darwin = "macos-15-intel"
+aarch64-apple-darwin = "macos-15"
+aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"

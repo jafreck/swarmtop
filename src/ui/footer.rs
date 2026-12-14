@@ -45,8 +45,8 @@ pub fn render_footer(
             ("t", "theme"),
             ("c", "cfg"),
             ("x/X", "kill"),
-            ("?", "help"),
-            ("q", "quit"),
+            ("?/F1", "help"),
+            ("q/F10", "quit"),
         ];
         spans.push(Span::raw(" "));
         for (k, desc) in hints {

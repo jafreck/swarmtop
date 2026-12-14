@@ -144,6 +144,81 @@ fn keybindings_overlays_and_release_filtering() {
 }
 
 #[test]
+fn standard_navigation_and_function_keys() {
+    let mut snap = build_demo_snapshot(2000);
+    let mut state = UiState::from_config(&AppConfig::default(), None, None);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for (code, expected) in [
+        (KeyCode::End, snap.sessions.len() - 1),
+        (KeyCode::Home, 0),
+        (KeyCode::Char('G'), snap.sessions.len() - 1),
+        (KeyCode::Char('g'), 0),
+    ] {
+        state.peek_scroll = 5;
+        state.handle_key(press(code), &snap);
+        assert_eq!(state.selected, expected);
+        assert_eq!(state.peek_scroll, 0);
+    }
+
+    state.handle_key(press(KeyCode::F(1)), &snap);
+    assert_eq!(state.modal, ActiveModal::Help);
+    state.handle_key(press(KeyCode::F(1)), &snap);
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(
+        state.handle_key(press(KeyCode::F(5)), &snap),
+        UiAction::ManualRefresh
+    );
+
+    state.handle_key(press(KeyCode::Char('/')), &snap);
+    state.handle_key(press(KeyCode::Char('q')), &snap);
+    assert_eq!(state.filter_text, "q");
+    for key in [
+        press(KeyCode::F(10)),
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        assert_eq!(state.handle_key(key, &snap), UiAction::Quit);
+    }
+    state.handle_key(press(KeyCode::Esc), &snap);
+    snap.sessions.clear();
+    state.handle_key(press(KeyCode::End), &snap);
+    assert_eq!(state.selected, 0);
+}
+
+#[test]
+fn modal_cancellation_and_safe_confirmation_defaults() {
+    let snap = build_demo_snapshot(2000);
+    let mut state = UiState::from_config(&AppConfig::default(), None, None);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    state.handle_key(press(KeyCode::Char('t')), &snap);
+    state.handle_key(press(KeyCode::End), &snap);
+    assert_eq!(state.theme_name, THEME_NAMES[THEME_NAMES.len() - 1]);
+    state.handle_key(press(KeyCode::Home), &snap);
+    assert_eq!(state.theme_name, THEME_NAMES[0]);
+    state.handle_key(press(KeyCode::Down), &snap);
+    state.handle_key(press(KeyCode::Char('q')), &snap);
+    assert_eq!(state.theme_name, AppConfig::default().theme);
+    assert_eq!(state.modal, ActiveModal::None);
+
+    for code in [KeyCode::Char('v'), KeyCode::Char('c'), KeyCode::F(1)] {
+        state.handle_key(press(code), &snap);
+        state.handle_key(press(KeyCode::Char('q')), &snap);
+        assert_eq!(state.modal, ActiveModal::None);
+    }
+    for open in [KeyCode::Char('x'), KeyCode::Char('X')] {
+        for cancel in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('q')] {
+            state.handle_key(press(open), &snap);
+            assert_ne!(state.modal, ActiveModal::None);
+            let modified_yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+            assert_eq!(state.handle_key(modified_yes, &snap), UiAction::None);
+            assert_ne!(state.modal, ActiveModal::None);
+            assert_eq!(state.handle_key(press(cancel), &snap), UiAction::None);
+            assert_eq!(state.modal, ActiveModal::None);
+        }
+    }
+}
+
+#[test]
 fn kill_safety_guardrails_reject_protected_and_reused_pids() {
     let me = std::process::id();
     let table = ProcessTable::from_processes(vec![
