@@ -337,6 +337,7 @@ impl Provider for CodexProvider {
                             SessionStatus::Done
                         },
                         tokens: st.usage.total(),
+                        cost: None,
                         tool_calls: st.tool_peek.len() as u32,
                         duration_ms: if st.last_activity_ms >= st.started_at_ms
                             && st.started_at_ms > 0

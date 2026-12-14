@@ -152,6 +152,8 @@ pub struct SubagentInfo {
     pub model: Option<String>,
     pub status: SessionStatus,
     pub tokens: u64,
+    #[serde(default)]
+    pub cost: Option<CostBreakdown>,
     pub tool_calls: u32,
     pub duration_ms: Option<u64>,
 }

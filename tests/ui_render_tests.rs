@@ -4,7 +4,7 @@ use ratatui::backend::TestBackend;
 use swarmtop::config::AppConfig;
 use swarmtop::demo::build_demo_snapshot;
 use swarmtop::error::SysError;
-use swarmtop::model::{SessionStatus, Snapshot, SubagentInfo};
+use swarmtop::model::{CostBreakdown, SessionStatus, Snapshot, SubagentInfo};
 use swarmtop::sys::{ProcessInfo, ProcessTable, validate_kill_safety};
 use swarmtop::theme::{THEME_NAMES, Theme};
 use swarmtop::ui::render_frame;
@@ -253,6 +253,7 @@ fn navigation_scrolls_every_parent_and_subagent_into_view() {
             model: None,
             status: SessionStatus::Executing,
             tokens: 1,
+            cost: None,
             tool_calls: 1,
             duration_ms: None,
         })
@@ -327,6 +328,7 @@ fn completed_subagent_filter_preserves_unfinished_rows_and_selection() {
         status,
         model: None,
         tokens: 1,
+        cost: None,
         tool_calls: 1,
         duration_ms: None,
     })
@@ -449,6 +451,24 @@ fn subagent_selection_survives_refresh_and_does_not_kill_parent() {
         state.modal,
         ActiveModal::ConfirmKillSession { .. }
     ));
+}
+
+#[test]
+fn subagent_spend_is_rendered_and_unavailable_cost_is_not_zero() {
+    let mut snap = build_demo_snapshot(2000);
+    snap.sessions.truncate(1);
+    snap.sessions[0].subagents[0].cost = Some(CostBreakdown {
+        total_usd: 1.23,
+        pricing_matched: true,
+        ..Default::default()
+    });
+    let mut state = UiState::from_config(&AppConfig::default(), None, None);
+    state.selected = 1;
+    let rendered = render_snapshot_to_string(140, 45, "btop", &snap, &mut state);
+    assert!(rendered.contains("Cost: $1.23"));
+    snap.sessions[0].subagents[0].cost = None;
+    let rendered = render_snapshot_to_string(140, 45, "btop", &snap, &mut state);
+    assert!(rendered.contains("Cost: —"));
 }
 
 #[test]
