@@ -1,7 +1,8 @@
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swarmtop::config::AppConfig;
 use swarmtop::model::SNAPSHOT_SCHEMA_VERSION;
 use swarmtop::setup::run_setup_in;
@@ -93,7 +94,9 @@ fn setup_atomic_non_destructive_and_custom_statusline_guard() {
     );
 
     // 2. Idempotent second run succeeds cleanly
-    assert!(run_setup_in(&claude_root).is_ok());
+    let rerun = run_setup_in(&claude_root).unwrap();
+    assert!(!rerun.updated_settings);
+    assert!(rerun.backup_path.is_none());
 
     // 3. Existing custom statusLine -> MUST refuse without overwriting!
     fs::write(
@@ -115,13 +118,186 @@ fn setup_atomic_non_destructive_and_custom_statusline_guard() {
     );
 }
 
+fn legacy_hook(root: &Path, installer: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+# Installed by {installer} --setup (jq-free, atomic rate-limit capture for Claude Code)
+set -eu
+OUT="{}"
+TMP="${{OUT}}.tmp.$$"
+PAYLOAD="$(cat)"
+if [ -n "$PAYLOAD" ]; then
+    printf '%s\n' "$PAYLOAD" > "$TMP"
+    mv -f "$TMP" "$OUT"
+fi
+"#,
+        root.join("agenttop-rate-limits.json").display()
+    )
+}
+
+#[test]
+fn setup_refusals_leave_scripts_and_backups_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let script = root.join("agenttop-statusline.sh");
+    let settings = root.join("settings.json");
+    let backup = root.join("settings.json.bak");
+    let legacy = legacy_hook(root, "swarmtop");
+    fs::write(&script, &legacy).unwrap();
+
+    for existing in [
+        "{ invalid json".to_owned(), "[]".into(),
+        json!({"statusLine":{"type":"command","command":"/other/agenttop-statusline.sh"}}).to_string(),
+        json!({"statusLine":{"type":"command","command": format!("{} && custom-bar", script.display())}}).to_string(),
+        json!({"statusLine":{"type":"custom","command":script}}).to_string(),
+        json!({"statusLine":{"padding":3}}).to_string(),
+    ] {
+        fs::write(&settings, &existing).unwrap();
+        assert!(run_setup_in(root).is_err());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), existing);
+        assert_eq!(fs::read_to_string(&script).unwrap(), legacy);
+        assert!(!backup.exists());
+    }
+
+    // Even the correct path and installer header aren't proof an edited file is ours.
+    let edited = format!("{legacy}custom-bar\n");
+    fs::write(&script, &edited).unwrap();
+    for existing in [
+        "{}".to_owned(),
+        json!({"statusLine":{"type":"command","command":script}}).to_string(),
+    ] {
+        fs::write(&settings, &existing).unwrap();
+        assert!(run_setup_in(root).is_err());
+        assert_eq!(fs::read_to_string(&script).unwrap(), edited);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), existing);
+        assert!(!backup.exists());
+    }
+}
+
+#[test]
+fn setup_upgrades_released_hooks_without_losing_statusline_options() {
+    let tmp = TempDir::new().unwrap();
+    for installer in ["agenttop", "swarmtop"] {
+        let root = tmp.path().join(installer);
+        fs::create_dir(&root).unwrap();
+        let script = root.join("agenttop-statusline.sh");
+        let legacy = legacy_hook(&root, installer);
+        fs::write(&script, &legacy).unwrap();
+        let settings = root.join("settings.json");
+        let options =
+            json!({"type":"command","command":script,"padding":4,"future":{"custom":true}});
+        let original = json!({"statusLine":options}).to_string();
+        fs::write(&settings, &original).unwrap();
+        let backup = root.join("settings.json.bak");
+        if installer == "agenttop" {
+            fs::write(&backup, "original backup").unwrap();
+        }
+
+        let report = run_setup_in(&root).unwrap();
+        assert!(report.updated_settings);
+        if installer == "agenttop" {
+            assert!(report.backup_path.is_none());
+            assert_eq!(fs::read_to_string(backup).unwrap(), "original backup");
+        } else {
+            assert_eq!(
+                fs::read_to_string(report.backup_path.unwrap()).unwrap(),
+                original
+            );
+        }
+        assert_ne!(fs::read_to_string(&script).unwrap(), legacy);
+        let mut saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_ne!(saved["statusLine"]["command"], options["command"]);
+        saved["statusLine"]["command"] = options["command"].clone();
+        assert_eq!(saved["statusLine"], options);
+        assert!(!run_setup_in(&root).unwrap().updated_settings);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_hook_runs_from_quoted_paths_and_captures_privately() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace's \"dir\" $HOME");
+    let report = run_setup_in(&root).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(report.settings_path.as_path()), 0o600);
+    assert_eq!(mode(report.script_path.as_path()), 0o700);
+    let settings: Value =
+        serde_json::from_slice(&fs::read(&report.settings_path).unwrap()).unwrap();
+    let payload = br#"{"rate_limits":{"five_hour":{"used_percentage":42}}}"#;
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(settings["statusLine"]["command"].as_str().unwrap())
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload).unwrap();
+    assert!(child.wait().unwrap().success());
+    let capture = root.join("agenttop-rate-limits.json");
+    assert_eq!(fs::read(&capture).unwrap(), payload);
+    assert_eq!(mode(&capture), 0o600);
+    assert!(!run_setup_in(&root).unwrap().updated_settings);
+    assert!(!root.join("settings.json.bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_and_config_replacements_preserve_access_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let settings = root.join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o640)).unwrap();
+    let backup = run_setup_in(root).unwrap().backup_path.unwrap();
+    assert_eq!(
+        fs::metadata(settings).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let cfg = root.join("config.toml");
+    AppConfig::default().save_preserving_comments(&cfg).unwrap();
+    assert_eq!(
+        fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o400)).unwrap();
+    AppConfig::default().save_preserving_comments(&cfg).unwrap();
+    assert_eq!(
+        fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+}
+
+#[test]
+fn config_save_refuses_malformed_live_edits() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.toml");
+    let cfg = AppConfig::load(&path).unwrap();
+    for invalid in ["theme = ", "panels = false", "[panels]\nquota = 'oops'"] {
+        fs::write(&path, invalid).unwrap();
+        assert!(cfg.save_preserving_comments(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
 #[test]
 fn config_toml_edit_preserves_comments_and_unknown_keys() {
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("config.toml");
     fs::write(
         &cfg_path,
-        "# User top comment\ntheme = \"btop\" # inline comment\ncustom_user_key = \"keep-me\"\n",
+        "# User top comment\ntheme = \"btop\" # inline comment\ncustom_user_key = \"keep-me\"\nhidden_agents = [\n  'codex', # inactive\n] # agents\npanels = { quota = true, other = 42 } # panel choices\n",
     )
     .unwrap();
 
@@ -130,12 +306,22 @@ fn config_toml_edit_preserves_comments_and_unknown_keys() {
     cfg.theme = "dracula".to_string();
     cfg.bell = true;
     cfg.hide_completed_subagents = true;
+    cfg.panels.quota = false;
     cfg.save_preserving_comments(&cfg_path).unwrap();
 
     let saved = fs::read_to_string(&cfg_path).unwrap();
     assert!(saved.contains("# User top comment"));
     assert!(saved.contains("custom_user_key = \"keep-me\""));
-    assert!(saved.contains("theme = \"dracula\""));
+    assert!(saved.contains("theme = \"dracula\" # inline comment"));
+    assert!(saved.contains("other = 42"));
+    assert!(saved.contains("# panel choices"));
+    assert!(saved.contains("hidden_agents = [\n  'codex', # inactive\n] # agents"));
     assert!(saved.contains("bell = true"));
-    assert!(AppConfig::load(&cfg_path).unwrap().hide_completed_subagents);
+    let loaded = AppConfig::load(&cfg_path).unwrap();
+    assert!(loaded.hide_completed_subagents);
+    assert!(!loaded.panels.quota);
+
+    cfg.hidden_agents.clear();
+    cfg.save_preserving_comments(&cfg_path).unwrap();
+    assert!(AppConfig::load(&cfg_path).unwrap().hidden_agents.is_empty());
 }
