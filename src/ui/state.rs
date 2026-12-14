@@ -225,6 +225,10 @@ impl UiState {
                 | KeyCode::Char('k')
                 | KeyCode::PageUp
                 | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Char('g')
+                | KeyCode::Char('G')
                 | KeyCode::Char('[')
                 | KeyCode::Char(']')
         );
@@ -232,8 +236,20 @@ impl UiState {
             return UiAction::None;
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if key.code == KeyCode::F(10)
+            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
+        {
             return UiAction::Quit;
+        }
+
+        if key.modifiers.intersects(
+            KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::HYPER
+                | KeyModifiers::META,
+        ) {
+            return UiAction::None;
         }
 
         // Handle active filter editing first
@@ -265,7 +281,7 @@ impl UiState {
             ActiveModal::Help => {
                 if matches!(
                     key.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) | KeyCode::Char('q')
                 ) {
                     self.modal = ActiveModal::None;
                 }
@@ -273,7 +289,7 @@ impl UiState {
             }
             ActiveModal::View => {
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('v') | KeyCode::Enter => {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') | KeyCode::Enter => {
                         self.modal = ActiveModal::None;
                         return UiAction::SaveConfig;
                     }
@@ -310,13 +326,25 @@ impl UiState {
                             original_theme,
                         };
                     }
+                    KeyCode::Home | KeyCode::Char('g') | KeyCode::End | KeyCode::Char('G') => {
+                        cursor = if matches!(key.code, KeyCode::Home | KeyCode::Char('g')) {
+                            0
+                        } else {
+                            THEME_NAMES.len() - 1
+                        };
+                        self.theme_name = THEME_NAMES[cursor].to_string();
+                        self.modal = ActiveModal::Theme {
+                            cursor,
+                            original_theme,
+                        };
+                    }
                     KeyCode::Enter => {
                         self.theme_name = THEME_NAMES[cursor].to_string();
                         self.modal = ActiveModal::None;
                         self.status_message = Some(format!("Theme saved: {}", self.theme_name));
                         return UiAction::SaveConfig;
                     }
-                    KeyCode::Esc | KeyCode::Char('t') => {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => {
                         self.theme_name = original_theme;
                         self.modal = ActiveModal::None;
                     }
@@ -334,6 +362,12 @@ impl UiState {
                         cursor = (cursor + 1).min(5);
                         self.modal = ActiveModal::Config { cursor };
                     }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        self.modal = ActiveModal::Config { cursor: 0 };
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        self.modal = ActiveModal::Config { cursor: 5 };
+                    }
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         match cursor {
                             0 => self.bell_enabled = !self.bell_enabled,
@@ -346,7 +380,7 @@ impl UiState {
                         }
                         return UiAction::SaveConfig;
                     }
-                    KeyCode::Esc | KeyCode::Char('c') => {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('c') => {
                         self.modal = ActiveModal::None;
                     }
                     _ => {}
@@ -366,7 +400,11 @@ impl UiState {
                             expected_start_ms: process_start_ms,
                         };
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    KeyCode::Char('n')
+                    | KeyCode::Char('N')
+                    | KeyCode::Char('q')
+                    | KeyCode::Esc
+                    | KeyCode::Enter => {
                         self.modal = ActiveModal::None;
                         self.status_message = Some("Kill cancelled".into());
                     }
@@ -380,7 +418,11 @@ impl UiState {
                         self.modal = ActiveModal::None;
                         return UiAction::KillAllOrphans;
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    KeyCode::Char('n')
+                    | KeyCode::Char('N')
+                    | KeyCode::Char('q')
+                    | KeyCode::Esc
+                    | KeyCode::Enter => {
                         self.modal = ActiveModal::None;
                         self.status_message = Some("Orphan kill cancelled".into());
                     }
@@ -406,6 +448,14 @@ impl UiState {
                     self.selected = (self.selected + 1).min(vis_len - 1);
                     self.peek_scroll = 0;
                 }
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.selected = 0;
+                self.peek_scroll = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.selected = vis_len.saturating_sub(1);
+                self.peek_scroll = 0;
             }
             KeyCode::PageUp | KeyCode::Char('[') => {
                 self.peek_scroll = self.peek_scroll.saturating_sub(2);
@@ -482,8 +532,8 @@ impl UiState {
                 };
             }
             KeyCode::Char('c') => self.modal = ActiveModal::Config { cursor: 0 },
-            KeyCode::Char('?') => self.modal = ActiveModal::Help,
-            KeyCode::Char('r') => {
+            KeyCode::Char('?') | KeyCode::F(1) => self.modal = ActiveModal::Help,
+            KeyCode::Char('r') | KeyCode::F(5) => {
                 self.status_message = Some("Refreshing…".into());
                 return UiAction::ManualRefresh;
             }

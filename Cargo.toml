@@ -6,8 +6,9 @@ rust-version = "1.89"
 description = "Zero-config, provably offline async Rust btop for AI coding agents (Claude Code, Codex, OpenCode, Copilot CLI)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jafreck/swarmtop"
+homepage = "https://github.com/jafreck/swarmtop#readme"
 readme = "README.md"
-keywords = ["tui", "monitor", "ai", "agent", "claude", "copilot", "codex"]
+keywords = ["tui", "monitor", "ai", "agents", "cli"]
 categories = ["command-line-utilities"]
 
 [dependencies]

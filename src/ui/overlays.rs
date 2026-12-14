@@ -92,7 +92,7 @@ fn render_view_modal(frame: &mut Frame<'_>, area: Rect, state: &UiState, theme: 
         })
         .collect();
     lines.push(Line::from(Span::styled(
-        " Enter / Esc to close & save",
+        " Enter / Esc / q to close & save",
         Style::default().fg(theme.muted),
     )));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -126,7 +126,7 @@ fn render_theme_modal(frame: &mut Frame<'_>, area: Rect, cursor: usize, theme: &
         .collect();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " ↑↓ preview · Enter save · Esc cancel",
+        " ↑↓ preview · Enter save · Esc/q back",
         Style::default().fg(theme.muted),
     )));
 
@@ -195,7 +195,7 @@ fn render_config_modal(
         })
         .collect();
     lines.push(Line::from(Span::styled(
-        " ↑↓ select · Space/Enter toggle & save · Esc close",
+        " ↑↓ select · Space/Enter toggle · Esc/q close",
         Style::default().fg(theme.muted),
     )));
 
@@ -203,7 +203,7 @@ fn render_config_modal(
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-    let rect = centered_rect(64, 20, area);
+    let rect = centered_rect(78, 23, area);
     frame.render_widget(Clear, rect);
     let block = notch_block(None, "help & legend", true, theme);
     let inner = block.inner(rect);
@@ -222,13 +222,15 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         )),
         Line::from(""),
         Line::from("  ↑/↓ or j/k    Select session         Enter   Jump to terminal"),
+        Line::from("  Home/g End/G  First / last session   PgUp/Dn Scroll detail pane"),
         Line::from("  b             Jump to last approval   /      Filter sessions"),
         Line::from("  s             Cycle sort column       T      Toggle subagent tree"),
         Line::from("  p / 8         Toggle Tool-Call Peek   l / f  Timeline / File audit"),
-        Line::from("  [ / ]         Scroll Peek pane        1-7    Toggle panels"),
-        Line::from("  v / t / c     View / Theme / Config   r      Force refresh"),
+        Line::from("  [ / ]         Scroll detail pane      1-7    Toggle panels"),
+        Line::from("  v / t / c     View / Theme / Config   r/F5   Force refresh"),
         Line::from("  x / X         Kill session / orphans  W/U/S  Narrow mode tabs"),
-        Line::from("  ? / Esc / q   Close modal / Quit"),
+        Line::from("  ? / F1        Help                    q/F10/Ctrl-C  Quit"),
+        Line::from("  Esc / q       Close modal             Enter  Default No on kill"),
         Line::from(""),
         Line::from(Span::styled(
             " Zero-network guarantee: 100% offline, bundled genai-prices & SQLite.",

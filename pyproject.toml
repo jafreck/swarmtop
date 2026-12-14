@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "swarmtop"
+dynamic = ["version", "description", "readme", "license"]
+requires-python = ">=3.9"
+classifiers = [
+  "Environment :: Console",
+  "Programming Language :: Rust",
+  "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/jafreck/swarmtop"
+Repository = "https://github.com/jafreck/swarmtop"
+
+[tool.maturin]
+bindings = "bin"
+strip = true
+locked = true
