@@ -13,10 +13,12 @@ targets = [
   "x86_64-pc-windows-msvc",
 ]
 tap = "jafreck/homebrew-tap"
-publish-jobs = ["homebrew", "./publish-registries"]
+# The top-level publisher handles registry authentication after release builds.
+publish-jobs = []
+post-announce-jobs = ["./dispatch-publishing"]
 local-artifacts-jobs = ["./ci", "./build-pypi"]
 pr-run-mode = "upload"
-github-custom-job-permissions = { publish-registries = { contents = "read", id-token = "write" } }
+github-custom-job-permissions = { dispatch-publishing = { actions = "write" } }
 
 [dist.github-custom-runners]
 x86_64-apple-darwin = "macos-15-intel"
