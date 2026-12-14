@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -68,6 +70,16 @@ pub enum NarrowTab {
     System,
 }
 
+pub type OrphanTargets = BTreeSet<(u32, u64)>;
+
+pub(super) fn orphan_targets(snap: &Snapshot) -> OrphanTargets {
+    snap.orphan_ports
+        .iter()
+        .filter(|o| o.pid > 1 && o.process_start_ms != 0)
+        .map(|o| (o.pid, o.process_start_ms))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -87,7 +99,7 @@ pub enum ActiveModal {
         shared_session_count: usize,
     },
     ConfirmKillOrphans {
-        count: usize,
+        targets: OrphanTargets,
     },
 }
 
@@ -100,7 +112,7 @@ pub enum UiAction {
     JumpLastBell,
     SaveConfig,
     KillPid { pid: u32, expected_start_ms: u64 },
-    KillAllOrphans,
+    KillOrphans(OrphanTargets),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -595,11 +607,11 @@ impl UiState {
                 }
                 return UiAction::None;
             }
-            ActiveModal::ConfirmKillOrphans { .. } => {
+            ActiveModal::ConfirmKillOrphans { targets } => {
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         self.modal = ActiveModal::None;
-                        return UiAction::KillAllOrphans;
+                        return UiAction::KillOrphans(targets);
                     }
                     KeyCode::Char('n')
                     | KeyCode::Char('N')
@@ -754,12 +766,11 @@ impl UiState {
                 }
             }
             KeyCode::Char('X') => {
-                if !snap.orphan_ports.is_empty() {
-                    self.modal = ActiveModal::ConfirmKillOrphans {
-                        count: snap.orphan_ports.len(),
-                    };
+                let targets = orphan_targets(snap);
+                if !targets.is_empty() {
+                    self.modal = ActiveModal::ConfirmKillOrphans { targets };
                 } else {
-                    self.status_message = Some("No orphan ports detected".into());
+                    self.status_message = Some("No eligible orphan processes".into());
                 }
             }
             // Narrow-mode section tabs & zoom

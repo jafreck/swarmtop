@@ -197,8 +197,22 @@ fn standard_navigation_and_function_keys() {
 }
 
 #[test]
+fn orphan_dialog_displays_frozen_process_count_not_refreshed_port_count() {
+    let mut snap = build_demo_snapshot(5_000_000);
+    let mut another_port = snap.orphan_ports[0].clone();
+    another_port.port += 1;
+    snap.orphan_ports.push(another_port);
+    let mut state = UiState::from_config(&AppConfig::default(), None, None);
+    state.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE), &snap);
+
+    snap.orphan_ports[1].pid += 1;
+    let rendered = render_snapshot_to_string(140, 45, "btop", &snap, &mut state);
+    assert!(rendered.contains("Terminate 1 orphan"));
+}
+
+#[test]
 fn modal_cancellation_and_safe_confirmation_defaults() {
-    let snap = build_demo_snapshot(2000);
+    let snap = build_demo_snapshot(5_000_000);
     let mut state = UiState::from_config(&AppConfig::default(), None, None);
     let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
