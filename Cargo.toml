@@ -1,11 +1,11 @@
 [package]
-name = "agenttop"
+name = "swarmtop"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Zero-config, provably offline async Rust btop for AI coding agents (Claude Code, Codex, OpenCode, Copilot CLI)"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/jafreck/agenttop"
+repository = "https://github.com/jafreck/swarmtop"
 readme = "README.md"
 keywords = ["tui", "monitor", "ai", "agent", "claude", "copilot", "codex"]
 categories = ["command-line-utilities"]

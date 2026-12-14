@@ -92,7 +92,7 @@ pub fn render_frame(
             Line::from(""),
             Line::from(Span::styled(
                 format!(
-                    " agenttop — terminal too small ({}x{})",
+                    " swarmtop — terminal too small ({}x{})",
                     area.width, area.height
                 ),
                 Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),

@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
-use agenttop::tailer::{MAX_LINE_BYTES, TailOutcome, TailerCache};
+use swarmtop::tailer::{MAX_LINE_BYTES, TailOutcome, TailerCache};
 use tempfile::TempDir;
 
 #[test]

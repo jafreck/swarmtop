@@ -1,4 +1,4 @@
-use agenttop::collector::tmux::{generate_nonce, parse_tmux_panes_output};
+use swarmtop::collector::tmux::{generate_nonce, parse_tmux_panes_output};
 
 #[test]
 fn parses_valid_multi_pane_output() {

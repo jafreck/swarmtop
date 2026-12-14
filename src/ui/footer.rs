@@ -79,7 +79,7 @@ pub fn render_footer(
         if !snap.schema_drift.is_empty() {
             spans.push(Span::styled(
                 format!(
-                    "│ ⚠ schema drift ({}) — run `agenttop --doctor`",
+                    "│ ⚠ schema drift ({}) — run `swarmtop --doctor`",
                     snap.schema_drift.len()
                 ),
                 Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),

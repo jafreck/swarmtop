@@ -1,13 +1,13 @@
-use agenttop::config::AppConfig;
-use agenttop::demo::build_demo_snapshot;
-use agenttop::error::SysError;
-use agenttop::sys::{ProcessInfo, ProcessTable, validate_kill_safety};
-use agenttop::theme::{THEME_NAMES, Theme};
-use agenttop::ui::render_frame;
-use agenttop::ui::state::{ActiveModal, DetailTab, NarrowTab, SortColumn, UiAction, UiState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use swarmtop::config::AppConfig;
+use swarmtop::demo::build_demo_snapshot;
+use swarmtop::error::SysError;
+use swarmtop::sys::{ProcessInfo, ProcessTable, validate_kill_safety};
+use swarmtop::theme::{THEME_NAMES, Theme};
+use swarmtop::ui::render_frame;
+use swarmtop::ui::state::{ActiveModal, DetailTab, NarrowTab, SortColumn, UiAction, UiState};
 
 fn render_to_string(width: u16, height: u16, theme_name: &str, state: &UiState) -> String {
     let snap = build_demo_snapshot(2000);
@@ -35,7 +35,7 @@ fn renders_demo_across_all_12_themes_without_panic() {
     for &name in &THEME_NAMES {
         let state = UiState::from_config(&cfg, Some(name), None);
         let rendered = render_to_string(140, 45, name, &state);
-        assert!(rendered.contains("agenttop"), "theme {name} missing header");
+        assert!(rendered.contains("swarmtop"), "theme {name} missing header");
         assert!(
             rendered.contains("ironmill"),
             "theme {name} missing session"
@@ -176,7 +176,7 @@ fn kill_safety_guardrails_reject_protected_and_reused_pids() {
             ppid: 500,
             uid: None,
             start_time_ms: 3000,
-            comm: "agenttop".into(),
+            comm: "swarmtop".into(),
             exe: String::new(),
             cmdline: String::new(),
             cwd: String::new(),

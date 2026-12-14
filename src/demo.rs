@@ -163,8 +163,8 @@ pub fn build_demo_snapshot(interval_ms: u64) -> Snapshot {
         pid: 42110,
         process_start_ms: now.saturating_sub(840_000),
         session_id: "demo-copilot-cli-02".into(),
-        cwd: "/Users/dev/src/agenttop".into(),
-        project_name: "agenttop".into(),
+        cwd: "/Users/dev/src/swarmtop".into(),
+        project_name: "swarmtop".into(),
         config_root: "~/.copilot".into(),
         version: "1.0.29".into(),
         started_at_ms: now.saturating_sub(840_000),
@@ -214,7 +214,7 @@ pub fn build_demo_snapshot(interval_ms: u64) -> Snapshot {
         tmux: Some(TmuxLocation {
             session: "work".into(),
             window_index: 2,
-            window_name: "agenttop".into(),
+            window_name: "swarmtop".into(),
             pane_index: 1,
         }),
         subagents: vec![SubagentInfo {
@@ -537,7 +537,7 @@ pub fn build_demo_snapshot(interval_ms: u64) -> Snapshot {
             reason:
                 "Demo schema-drift alert: live process matched, expected table `session_v3` missing"
                     .into(),
-            hint: "Run `agenttop --doctor` for schema details".into(),
+            hint: "Run `swarmtop --doctor` for schema details".into(),
         }],
     }
 }

@@ -100,7 +100,7 @@ pub fn render_quota_panel(frame: &mut Frame<'_>, area: Rect, snap: &Snapshot, th
                 Style::default().fg(theme.muted),
             )),
             Line::from(Span::styled(
-                " Run `agenttop --setup` for Claude.",
+                " Run `swarmtop --setup` for Claude.",
                 Style::default().fg(theme.muted),
             )),
         ]);

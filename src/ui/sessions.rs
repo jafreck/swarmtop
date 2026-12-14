@@ -65,7 +65,7 @@ fn render_sessions_table(
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 if state.filter_text.is_empty() {
-                    " No live AI coding agent sessions detected (try `agenttop --demo` or `--doctor`)"
+                    " No live AI coding agent sessions detected (try `swarmtop --demo` or `--doctor`)"
                 } else {
                     " No sessions match the current filter (Esc to clear)"
                 },

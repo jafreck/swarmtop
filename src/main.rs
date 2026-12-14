@@ -6,11 +6,11 @@ use clap::Parser;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = agenttop::cli::Cli::parse();
-    match agenttop::run(cli).await {
+    let cli = swarmtop::cli::Cli::parse();
+    match swarmtop::run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("agenttop error: {err}");
+            eprintln!("swarmtop error: {err}");
             ExitCode::FAILURE
         }
     }

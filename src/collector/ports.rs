@@ -16,7 +16,7 @@ struct OwnedPortRecord {
 
 /// Provenance-strict orphan port tracker (Section 11 Amendment #7):
 /// Only a `(pid, port, start_time_ms)` previously observed as a non-ancestor descendant
-/// of an `agenttop`-tracked session that subsequently exited is classified as an orphan port.
+/// of a `swarmtop`-tracked session that subsequently exited is classified as an orphan port.
 #[derive(Debug, Default)]
 pub struct OrphanPortTracker {
     observed_descendant_ports: HashMap<(u32, u16), OwnedPortRecord>,

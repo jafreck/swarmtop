@@ -1,9 +1,9 @@
 use std::fs;
 use std::time::Instant;
 
-use agenttop::provider::claude::ClaudeProvider;
-use agenttop::provider::{Provider, ProviderContext};
-use agenttop::sys::{ProcessInfo, ProcessTable};
+use swarmtop::provider::claude::ClaudeProvider;
+use swarmtop::provider::{Provider, ProviderContext};
+use swarmtop::sys::{ProcessInfo, ProcessTable};
 use tempfile::TempDir;
 
 /// Regression test for abtop#188:

@@ -5,10 +5,10 @@ use clap::Parser;
 /// Zero-config, provably offline async Rust btop for AI coding agents.
 ///
 /// PRIVACY NOTICE: `--json` outputs local session metadata including `summary`, `cwd`,
-/// `tool_peek`, and redacted `chat_tail`. `agenttop` never sends data over the network;
+/// `tool_peek`, and redacted `chat_tail`. `swarmtop` never sends data over the network;
 /// treat JSON snapshots as private local output.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "agenttop", version, about, long_about = None)]
+#[command(name = "swarmtop", version, about, long_about = None)]
 pub struct Cli {
     /// Collect once, print a formatted summary table, and exit.
     #[arg(long)]

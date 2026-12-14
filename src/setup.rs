@@ -138,7 +138,7 @@ fn build_statusline_script(claude_root: &Path) -> String {
     let target_str = target.to_string_lossy();
     format!(
         r#"#!/bin/sh
-# Installed by agenttop --setup (jq-free, atomic rate-limit capture for Claude Code)
+# Installed by swarmtop --setup (jq-free, atomic rate-limit capture for Claude Code)
 set -eu
 OUT="{target_str}"
 TMP="${{OUT}}.tmp.$$"

@@ -1,4 +1,4 @@
-# `agenttop`
+# `swarmtop`
 
 Zero-config, provably offline async Rust `btop` for AI coding agents — **Claude Code**, **Codex**, **OpenCode (v1 & v2)**, and **GitHub Copilot CLI**.
 
@@ -23,21 +23,21 @@ Zero-config, provably offline async Rust `btop` for AI coding agents — **Claud
 
 ```bash
 # Interactive TUI
-agenttop
+swarmtop
 
 # Rich synthetic multi-agent showcase
-agenttop --demo
+swarmtop --demo
 
 # Single-pass formatted table or versioned JSON snapshot (schema_version = 1)
-agenttop --once
-agenttop --json
-agenttop --json --watch
+swarmtop --once
+swarmtop --json
+swarmtop --json --watch
 
 # Offline diagnostics & schema-drift probe
-agenttop --doctor
+swarmtop --doctor
 
 # Safely install non-destructive Claude Code StatusLine rate-limit hook
-agenttop --setup
+swarmtop --setup
 ```
 
 ## Keybindings
@@ -56,9 +56,15 @@ agenttop --setup
 | `x` / `X` | Terminate selected session / kill orphan port processes (confirmed) |
 | `r` / `q` | Force immediate refresh / quit |
 
+## Existing Installations
+
+The package and command are now named `swarmtop`. Configuration and cache locations,
+Claude quota-hook filenames, and `AGENTTOP_LOG_FILE` retain their legacy `agenttop`
+names so existing settings and installed hooks continue to work.
+
 ## Privacy Notice
 
-`agenttop` is 100% offline and never transmits data over any network. `--json` prints local session metadata (`summary`, `cwd`, `tool_peek`, and redacted `chat_tail`) to stdout; treat exported snapshots as private local output.
+`swarmtop` is 100% offline and never transmits data over any network. `--json` prints local session metadata (`summary`, `cwd`, `tool_peek`, and redacted `chat_tail`) to stdout; treat exported snapshots as private local output.
 
 ## License
 

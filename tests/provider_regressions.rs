@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use agenttop::model::{LaunchSurface, SessionStatus};
-use agenttop::provider::claude::{ClaudeProvider, classify_claude_launch_surface};
-use agenttop::provider::codex::CodexProvider;
-use agenttop::provider::copilot::CopilotProvider;
-use agenttop::provider::opencode::OpenCodeProvider;
-use agenttop::provider::{Provider, ProviderContext};
-use agenttop::sys::{ProcessInfo, ProcessTable};
 use rusqlite::Connection;
+use swarmtop::model::{LaunchSurface, SessionStatus};
+use swarmtop::provider::claude::{ClaudeProvider, classify_claude_launch_surface};
+use swarmtop::provider::codex::CodexProvider;
+use swarmtop::provider::copilot::CopilotProvider;
+use swarmtop::provider::opencode::OpenCodeProvider;
+use swarmtop::provider::{Provider, ProviderContext};
+use swarmtop::sys::{ProcessInfo, ProcessTable};
 use tempfile::TempDir;
 
 fn make_proc(pid: u32, ppid: u32, comm: &str, exe: &str, cmdline: &str, cwd: &str) -> ProcessInfo {
@@ -216,7 +216,7 @@ fn claude_approval_heuristics_amendment_6() {
         make_proc(6001, 1, "claude", "/usr/bin/claude", "claude", cwd),
         make_proc(6002, 1, "claude", "/usr/bin/claude", "claude", cwd),
     ]);
-    let now_ms = agenttop::sys::sanitize::parse_timestamp_ms("2026-12-13T00:00:11Z").unwrap();
+    let now_ms = swarmtop::sys::sanitize::parse_timestamp_ms("2026-12-13T00:00:11Z").unwrap();
     let ctx = ProviderContext {
         procs: &procs,
         now_ms,
@@ -483,15 +483,15 @@ fn copilot_cli_lock_events_and_inclusive_input_tokens_db() {
     // Events JSONL including approval request, subagent, and fallback usage_record
     let events = [
         format!(
-            r#"{{"type":"session.start","timestamp":"2026-12-13T00:00:01Z","data":{{"sessionId":"{sid}","selectedModel":"claude-sonnet-4-5","reasoningEffort":"high","copilotVersion":"1.0.29","context":{{"cwd":"/repo/agenttop","branch":"main"}}}}}}"#
+            r#"{{"type":"session.start","timestamp":"2026-12-13T00:00:01Z","data":{{"sessionId":"{sid}","selectedModel":"claude-sonnet-4-5","reasoningEffort":"high","copilotVersion":"1.0.29","context":{{"cwd":"/repo/swarmtop","branch":"main"}}}}}}"#
         ),
-        r#"{"type":"user.message","timestamp":"2026-12-13T00:00:02Z","data":{"content":"Build agenttop Copilot provider"}}"#.to_string(),
+        r#"{"type":"user.message","timestamp":"2026-12-13T00:00:02Z","data":{"content":"Build swarmtop Copilot provider"}}"#.to_string(),
         r#"{"type":"tool.execution_start","timestamp":"2026-12-13T00:00:03Z","data":{"toolCallId":"tc-edit","toolName":"edit","arguments":{"path":"src/provider/copilot.rs"}}}"#.to_string(),
         r#"{"type":"tool.execution_complete","timestamp":"2026-12-13T00:00:04Z","data":{"toolCallId":"tc-edit","success":true,"durationMs":180}}"#.to_string(),
         r#"{"type":"subagent.started","timestamp":"2026-12-13T00:00:05Z","data":{"agentId":"ag-1","agentDisplayName":"Explore DB","model":"claude-haiku-4-5"}}"#.to_string(),
         r#"{"type":"subagent.completed","timestamp":"2026-12-13T00:00:06Z","data":{"agentId":"ag-1","totalTokens":12000,"totalToolCalls":3,"durationMs":1100}}"#.to_string(),
         r#"{"type":"session.usage_record","timestamp":"2026-12-13T00:00:07Z","data":{"usage":{"inputTokens":999999,"outputTokens":999999}}}"#.to_string(),
-        r#"{"type":"external_tool.requested","timestamp":"2026-12-13T00:00:08Z","data":{"toolCallId":"req-1","toolName":"bash","arguments":{"command":"gh repo create jafreck/agenttop --private"}}}"#.to_string(),
+        r#"{"type":"external_tool.requested","timestamp":"2026-12-13T00:00:08Z","data":{"toolCallId":"req-1","toolName":"bash","arguments":{"command":"gh repo create jafreck/swarmtop --private"}}}"#.to_string(),
     ];
     fs::write(sdir.join("events.jsonl"), events.join("\n") + "\n").unwrap();
 
@@ -513,8 +513,8 @@ fn copilot_cli_lock_events_and_inclusive_input_tokens_db() {
                  reasoning_tokens INTEGER
              );
              INSERT INTO sessions VALUES (
-                 '0a2439bf-test-copilot', '/repo/agenttop', 'jafreck/agenttop', 'main',
-                 'Build agenttop', 'cli', '2026-12-13 00:00:01', '2026-12-13 00:00:08'
+                 '0a2439bf-test-copilot', '/repo/swarmtop', 'jafreck/swarmtop', 'main',
+                 'Build swarmtop', 'cli', '2026-12-13 00:00:01', '2026-12-13 00:00:08'
              );
              -- Top-level call: input_tokens=50000 ALREADY INCLUDES cache_read=40000 + cache_write=5000!
              INSERT INTO assistant_usage_events
@@ -536,7 +536,7 @@ fn copilot_cli_lock_events_and_inclusive_input_tokens_db() {
         "copilot",
         "/usr/local/bin/copilot",
         "copilot",
-        "/repo/agenttop",
+        "/repo/swarmtop",
     )]);
     let ctx = ProviderContext {
         procs: &procs,

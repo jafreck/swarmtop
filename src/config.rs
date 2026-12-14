@@ -144,7 +144,7 @@ impl AppConfig {
 
 fn default_commented_doc() -> DocumentMut {
     let template = "\
-# agenttop configuration
+# swarmtop configuration
 # Themes: btop, dracula, catppuccin, tokyo-night, gruvbox, nord,
 #         light, white, high-contrast, protanopia, deuteranopia, tritanopia
 theme = \"btop\"

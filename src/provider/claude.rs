@@ -612,7 +612,7 @@ impl Provider for ClaudeProvider {
         }
         if !hook_found && roots.iter().any(|(_, e)| *e) {
             warnings.push(
-                "Claude quota hook not detected (run `agenttop --setup` to enable live 5h/7d quota)"
+                "Claude quota hook not detected (run `swarmtop --setup` to enable live 5h/7d quota)"
                     .to_string(),
             );
         }

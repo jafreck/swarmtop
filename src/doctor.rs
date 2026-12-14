@@ -7,7 +7,7 @@ use crate::model::snapshot::now_ms;
 use crate::provider::ProviderContext;
 use crate::sys::sanitize::abbreviate_home;
 
-/// Run `agenttop --doctor`: completely offline environment, provider schema,
+/// Run `swarmtop --doctor`: completely offline environment, provider schema,
 /// schema-drift, memory-metric capability, and jumper diagnostic report.
 pub fn run_doctor(config: &AppConfig) -> String {
     let mut state = CollectorState::new(config, 2000);
@@ -21,7 +21,7 @@ pub fn run_doctor(config: &AppConfig) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "agenttop v{} — Offline Diagnostics (--doctor)",
+        "swarmtop v{} — Offline Diagnostics (--doctor)",
         env!("CARGO_PKG_VERSION")
     );
     let _ = writeln!(

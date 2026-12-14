@@ -1,5 +1,5 @@
-use agenttop::model::CallUsage;
-use agenttop::pricing::{BurnRateTracker, price_call, price_calls};
+use swarmtop::model::CallUsage;
+use swarmtop::pricing::{BurnRateTracker, price_call, price_calls};
 
 #[test]
 fn per_call_pricing_matches_claude_openai_gemini_and_cache_savings() {

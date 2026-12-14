@@ -129,7 +129,7 @@ pub fn emit_bell_and_osc9<W: Write>(
 ) -> std::io::Result<()> {
     let clean_proj = sanitize_terminal_text(&alert.project_name);
     let clean_badge = sanitize_terminal_text(&alert.badge);
-    let msg = format!("agenttop: {clean_proj} ({clean_badge}) waiting for approval");
+    let msg = format!("swarmtop: {clean_proj} ({clean_badge}) waiting for approval");
 
     // BEL
     writer.write_all(b"\x07")?;

@@ -137,7 +137,7 @@ impl ProcessTable {
         out
     }
 
-    /// Returns `agenttop`'s own PID and every ancestor PID up to init/launchd.
+    /// Returns `swarmtop`'s own PID and every ancestor PID up to init/launchd.
     pub fn self_protected_pids(&self) -> HashSet<u32> {
         let me = std::process::id();
         let mut set: HashSet<u32> = self.ancestors(me).into_iter().collect();
@@ -274,11 +274,11 @@ pub fn validate_kill_safety(
         return Err(SysError::ProtectedPid(pid, "system init/kernel PID"));
     }
     if pid == std::process::id() {
-        return Err(SysError::ProtectedPid(pid, "agenttop self PID"));
+        return Err(SysError::ProtectedPid(pid, "swarmtop self PID"));
     }
     let protected = table.self_protected_pids();
     if protected.contains(&pid) {
-        return Err(SysError::ProtectedPid(pid, "agenttop ancestor process"));
+        return Err(SysError::ProtectedPid(pid, "swarmtop ancestor process"));
     }
 
     let info = table.get(pid).ok_or(SysError::NotFound(pid))?;

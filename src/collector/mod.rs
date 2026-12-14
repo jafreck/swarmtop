@@ -159,7 +159,7 @@ impl CollectorState {
                     live_pids,
                     data_path: out.data_path.clone(),
                     reason,
-                    hint: "Run `agenttop --doctor` for schema details".to_string(),
+                    hint: "Run `swarmtop --doctor` for schema details".to_string(),
                 });
             }
 

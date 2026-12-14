@@ -1,33 +1,33 @@
 use std::fs;
 use std::process::Command;
 
-use agenttop::config::AppConfig;
-use agenttop::model::SNAPSHOT_SCHEMA_VERSION;
-use agenttop::setup::run_setup_in;
 use serde_json::Value;
+use swarmtop::config::AppConfig;
+use swarmtop::model::SNAPSHOT_SCHEMA_VERSION;
+use swarmtop::setup::run_setup_in;
 use tempfile::TempDir;
 
-fn agenttop_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_agenttop"))
+fn swarmtop_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_swarmtop"))
 }
 
 #[test]
 fn cli_demo_once_and_json_schema_v1() {
-    let once_out = agenttop_bin()
+    let once_out = swarmtop_bin()
         .args(["--demo", "--once"])
         .output()
-        .expect("failed to execute agenttop --demo --once");
+        .expect("failed to execute swarmtop --demo --once");
     assert!(once_out.status.success());
     let stdout = String::from_utf8_lossy(&once_out.stdout);
     assert!(stdout.contains("ironmill"));
-    assert!(stdout.contains("agenttop"));
+    assert!(stdout.contains("swarmtop"));
     assert!(stdout.contains("Orphan Listening Ports"));
     assert!(stdout.contains("Schema-Drift Warnings"));
 
-    let json_out = agenttop_bin()
+    let json_out = swarmtop_bin()
         .args(["--demo", "--json"])
         .output()
-        .expect("failed to execute agenttop --demo --json");
+        .expect("failed to execute swarmtop --demo --json");
     assert!(json_out.status.success());
     let val: Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON snapshot");
     assert_eq!(
@@ -45,7 +45,7 @@ fn cli_demo_once_and_json_schema_v1() {
 #[test]
 fn cli_doctor_and_invalid_theme() {
     let tmp = TempDir::new().unwrap();
-    let doc_out = agenttop_bin()
+    let doc_out = swarmtop_bin()
         .arg("--doctor")
         .env("HOME", tmp.path())
         .output()
@@ -56,7 +56,7 @@ fn cli_doctor_and_invalid_theme() {
     assert!(text.contains("genai-prices 0.3 bundled"));
     assert!(text.contains("Terminal Jumpers"));
 
-    let bad_theme = agenttop_bin()
+    let bad_theme = swarmtop_bin()
         .args(["--demo", "--once", "--theme", "nonexistent-palette"])
         .output()
         .expect("failed to run invalid theme");

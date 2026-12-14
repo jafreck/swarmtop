@@ -16,7 +16,7 @@ pub fn render_header(
     demo: bool,
 ) {
     let mut spans = vec![Span::styled(
-        format!(" agenttop v{}", env!("CARGO_PKG_VERSION")),
+        format!(" swarmtop v{}", env!("CARGO_PKG_VERSION")),
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),

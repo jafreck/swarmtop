@@ -149,13 +149,13 @@ async fn run_json_mode(
     Ok(())
 }
 
-/// Format a crisp human-readable table for `agenttop --once`.
+/// Format a crisp human-readable table for `swarmtop --once`.
 pub fn format_once_table(snap: &Snapshot) -> String {
     let mut out = String::new();
     let agg = &snap.aggregate;
     let _ = writeln!(
         out,
-        "agenttop v{} | active {}/{} | waiting_approval {} | Σ MEM {} | Spend {} ({}/hr) | Cache saved -{}",
+        "swarmtop v{} | active {}/{} | waiting_approval {} | Σ MEM {} | Spend {} ({}/hr) | Cache saved -{}",
         env!("CARGO_PKG_VERSION"),
         agg.active_sessions,
         agg.total_sessions,

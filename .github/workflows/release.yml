@@ -51,14 +51,14 @@ jobs:
         run: |
           mkdir -p dist
           if [ "${{ matrix.ext }}" = "zip" ]; then
-            7z a "dist/agenttop-${{ matrix.target }}.zip" "target/${{ matrix.target }}/release/agenttop.exe" README.md LICENSE-MIT LICENSE-APACHE
+            7z a "dist/swarmtop-${{ matrix.target }}.zip" "target/${{ matrix.target }}/release/swarmtop.exe" README.md LICENSE-MIT LICENSE-APACHE
           else
-            tar -czf "dist/agenttop-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" agenttop -C "../../.." README.md LICENSE-MIT LICENSE-APACHE
+            tar -czf "dist/swarmtop-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" swarmtop -C "../../.." README.md LICENSE-MIT LICENSE-APACHE
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: agenttop-${{ matrix.target }}
+          name: swarmtop-${{ matrix.target }}
           path: dist/*
 
   publish:
