@@ -394,7 +394,8 @@ impl TreeMemAllocator {
             }
         }
 
-        children.sort_by_key(|a| std::cmp::Reverse(a.mem_bytes));
+        // Prioritize children holding listening ports so they are never truncated out by RAM cap
+        children.sort_by_key(|a| (a.listening_ports.is_empty(), std::cmp::Reverse(a.mem_bytes)));
         children.truncate(32);
 
         let stats = MemoryStats {

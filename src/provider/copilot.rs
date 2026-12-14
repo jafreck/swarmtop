@@ -1,8 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params_from_iter};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::model::{
@@ -39,6 +42,7 @@ struct CopilotEventState {
     last_activity_ms: u64,
     first_prompt: Option<String>,
     turn_count: u32,
+    compaction_count: u32,
     fallback_usage: TokenUsage,
     fallback_cost: CostBreakdown,
     fallback_context_used: u64,
@@ -172,7 +176,7 @@ impl CopilotProvider {
 
         for sid in &candidate_ids {
             let sdir = state_dir.join(sid);
-            for pid in find_live_lock_pids(&sdir, ctx) {
+            for pid in find_live_lock_pids(&sdir, live_procs, ctx) {
                 if found_pids.insert((sid.clone(), pid)) {
                     found.push((sid.clone(), pid, sdir.clone()));
                 }
@@ -194,7 +198,7 @@ impl CopilotProvider {
                 if seen_ids.contains(sid) {
                     continue;
                 }
-                for pid in find_live_lock_pids(&sdir, ctx) {
+                for pid in find_live_lock_pids(&sdir, live_procs, ctx) {
                     if found_pids.insert((sid.to_string(), pid)) {
                         found.push((sid.to_string(), pid, sdir.clone()));
                     }
@@ -202,7 +206,29 @@ impl CopilotProvider {
             }
         }
 
+        found.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         found
+    }
+}
+
+/// Classify whether a Copilot process is a CLI binary or an IDE/SDK host (`copilot-runtime`).
+pub fn classify_copilot_launch_surface(proc: &ProcessInfo) -> LaunchSurface {
+    let comm = proc.comm.to_ascii_lowercase();
+    let exe = normalize_slashes(&proc.exe).to_ascii_lowercase();
+    let cmd = normalize_slashes(&proc.cmdline).to_ascii_lowercase();
+    if comm == "copilot-runtime"
+        || comm == "copilot-runtime.exe"
+        || exe.ends_with("/copilot-runtime")
+        || exe.ends_with("/copilot-runtime.exe")
+        || exe.contains("visual studio code")
+        || exe.contains("vscode")
+        || exe.contains("copilot-sdk")
+        || cmd.contains("copilot-sdk")
+        || cmd.contains("copilot-runtime")
+    {
+        LaunchSurface::Ide
+    } else {
+        LaunchSurface::Cli
     }
 }
 
@@ -226,10 +252,15 @@ impl Provider for CopilotProvider {
         let cmd = normalize_slashes(&proc.cmdline).to_ascii_lowercase();
         comm == "copilot"
             || comm == "copilot.exe"
+            || comm == "copilot-runtime"
+            || comm == "copilot-runtime.exe"
             || exe.ends_with("/copilot")
             || exe.ends_with("/copilot.exe")
+            || exe.ends_with("/copilot-runtime")
+            || exe.ends_with("/copilot-runtime.exe")
             || cmd.contains("@github/copilot")
             || cmd.contains("/copilot-cli")
+            || cmd.contains("copilot-sdk")
     }
 
     fn collect(&mut self, ctx: &ProviderContext<'_>) -> ProviderOutput {
@@ -285,6 +316,7 @@ impl Provider for CopilotProvider {
             .unwrap_or_default();
 
         let mut active_event_paths = HashSet::new();
+        let mut anchored_pids: HashSet<u32> = HashSet::new();
 
         for (session_id, pid, sdir) in live_sessions {
             // Dynamic per-active-session watch dir (Amendment #4)
@@ -313,6 +345,9 @@ impl Provider for CopilotProvider {
 
             let meta = db_meta.get(&session_id);
             let usage_db = db_usage.get(&session_id);
+            if ev.is_none() && meta.is_none() && usage_db.is_none() {
+                continue;
+            }
             let proc_info = ctx.procs.get(pid);
 
             let cwd = ev
@@ -377,14 +412,13 @@ impl Provider for CopilotProvider {
                 })
                 .unwrap_or_default();
             let any_subagent_working = subagents.iter().any(|s| s.status.is_active());
-            let has_children = !ctx.procs.direct_children(pid).is_empty();
 
             let pending_approval = ev.and_then(|s| s.pending_approval.clone());
             let open_tools_nonempty = ev.is_some_and(|s| !s.open_tools.is_empty());
 
             let status = if pending_approval.is_some() {
                 SessionStatus::WaitingForApproval
-            } else if open_tools_nonempty || any_subagent_working || has_children {
+            } else if open_tools_nonempty || any_subagent_working {
                 SessionStatus::Executing
             } else {
                 match ev.map(|s| s.status_hint).unwrap_or_default() {
@@ -427,14 +461,16 @@ impl Provider for CopilotProvider {
                 .and_then(|s| s.branch.clone())
                 .or_else(|| meta.and_then(|m| m.branch.clone()));
 
-            let (_, norm_provider) = crate::pricing::normalize_model_and_provider("", &model);
-            let _ = norm_provider;
             let (prov_id, _) = crate::pricing::normalize_model_and_provider("", &model);
+            let launch_surface = proc_info
+                .map(classify_copilot_launch_surface)
+                .unwrap_or(LaunchSurface::Cli);
+            let owns_process_tree = anchored_pids.insert(pid);
 
             output.sessions.push(AgentSession {
                 provider: "copilot".to_string(),
                 badge: "GH".to_string(),
-                launch_surface: LaunchSurface::Cli,
+                launch_surface,
                 pid,
                 process_start_ms: proc_info.map(|p| p.start_time_ms).unwrap_or(started_at_ms),
                 session_id,
@@ -455,12 +491,12 @@ impl Provider for CopilotProvider {
                 context_used_tokens,
                 context_window,
                 context_percent,
-                compaction_count: 0,
+                compaction_count: ev.map(|s| s.compaction_count).unwrap_or(0),
                 turn_count: ev.map(|s| s.turn_count).unwrap_or(0),
                 usage,
                 cost,
                 memory: MemoryStats::default(),
-                owns_process_tree: true,
+                owns_process_tree,
                 git_branch,
                 git_dirty: false,
                 git_added: 0,
@@ -519,8 +555,37 @@ fn extract_session_id_from_path(path: &Path, state_dir: &Path) -> Option<String>
     }
 }
 
-fn find_live_lock_pids(session_dir: &Path, ctx: &ProviderContext<'_>) -> Vec<u32> {
+fn find_live_lock_pids(
+    session_dir: &Path,
+    live_procs: &[&ProcessInfo],
+    ctx: &ProviderContext<'_>,
+) -> Vec<u32> {
     let mut pids = Vec::new();
+    if live_procs.len() <= 32 {
+        for proc_info in live_procs {
+            let pid = proc_info.pid;
+            if !ctx.procs.is_alive(pid) {
+                continue;
+            }
+            let lock_path = session_dir.join(format!("inuse.{pid}.lock"));
+            if !fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_file()) {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&lock_path) {
+                let trimmed = content.trim();
+                if let Ok(inner_pid) = trimmed.parse::<u32>()
+                    && inner_pid != pid
+                {
+                    continue;
+                }
+            }
+            pids.push(pid);
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        return pids;
+    }
+
     let Ok(entries) = fs::read_dir(session_dir) else {
         return pids;
     };
@@ -562,7 +627,7 @@ fn query_recent_db_session_ids(conn: &Connection, live_procs: &[&ProcessInfo]) -
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 128")
+    if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 512")
         && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
     {
         for id in rows.flatten() {
@@ -721,20 +786,74 @@ fn query_db_usage(conn: &Connection, session_ids: &[String]) -> HashMap<String, 
     map
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTimestamp<'a> {
+    Num(u64),
+    Str(Cow<'a, str>),
+    Other(IgnoredAny),
+}
+
+impl RawTimestamp<'_> {
+    fn to_ms(&self) -> u64 {
+        match self {
+            Self::Num(n) => *n,
+            Self::Str(s) => parse_timestamp_ms(s).unwrap_or(0),
+            Self::Other(_) => 0,
+        }
+    }
+}
+
+/// Zero-allocation prefilter header that still validates full JSON syntax while skipping
+/// multi-MB ignored payloads (e.g. `hook.start`, `tool.execution_complete.result`).
+#[derive(Deserialize)]
+struct CopilotEventHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    ev_type: Option<Cow<'a, str>>,
+    #[serde(rename = "agentId", borrow)]
+    agent_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<RawTimestamp<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ToolCompleteEvent<'a> {
+    #[serde(borrow)]
+    data: Option<ToolCompleteData<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ToolCompleteData<'a> {
+    #[serde(rename = "toolCallId", borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
+    success: Option<bool>,
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<u64>,
+}
+
+fn is_host_metadata_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "rename_chat"
+            | "add_artifact_or_reference"
+            | "remove_artifact_or_reference"
+            | "list_artifacts_and_references"
+            | "tool_search_tool"
+            | "get_session_context"
+            | "get_current_session"
+            | "list_sessions"
+            | "readSessionsList"
+    )
+}
+
 fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
     state.lines_seen += 1;
-    let Ok(val) = serde_json::from_str::<Value>(line) else {
+    let Ok(header) = serde_json::from_str::<CopilotEventHeader<'_>>(line) else {
         state.parse_errors += 1;
         return;
     };
 
-    let ts = val
-        .get("timestamp")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(parse_timestamp_ms))
-        })
-        .unwrap_or(0);
+    let ts = header.timestamp.as_ref().map_or(0, RawTimestamp::to_ms);
     if ts > 0 {
         if state.started_at_ms == 0 || ts < state.started_at_ms {
             state.started_at_ms = ts;
@@ -744,16 +863,88 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
         }
     }
 
-    let Some(ev_type) = val.get("type").and_then(Value::as_str) else {
+    let Some(ev_type_cow) = header.ev_type else {
+        state.parse_errors += 1;
+        return;
+    };
+    let ev_type = ev_type_cow.as_ref();
+    let header_agent_id = header.agent_id.as_deref().filter(|id| !id.is_empty());
+
+    // Fast path: skip high-volume events we don't fold without building a serde_json::Value DOM.
+    if let Some(_aid) = header_agent_id
+        && !matches!(
+            ev_type,
+            "subagent.started"
+                | "subagent.completed"
+                | "session.usage_record"
+                | "tool.execution_start"
+                | "assistant.message"
+                | "session.model_change"
+        )
+    {
+        return;
+    }
+
+    if header_agent_id.is_none() && ev_type == "tool.execution_complete" {
+        if let Ok(parsed) = serde_json::from_str::<ToolCompleteEvent<'_>>(line) {
+            let id = parsed
+                .data
+                .as_ref()
+                .and_then(|d| d.tool_call_id.as_deref())
+                .unwrap_or("");
+            let success = parsed.data.as_ref().and_then(|d| d.success).unwrap_or(true);
+            let dur = parsed
+                .data
+                .as_ref()
+                .and_then(|d| d.duration_ms)
+                .or_else(|| {
+                    state.open_tools.get(id).and_then(|t| {
+                        if ts >= t.started_at_ms && t.started_at_ms > 0 {
+                            Some(ts - t.started_at_ms)
+                        } else {
+                            None
+                        }
+                    })
+                });
+            complete_open_tool(state, id, success, dur);
+        }
+        return;
+    }
+
+    if header_agent_id.is_none()
+        && !matches!(
+            ev_type,
+            "session.start"
+                | "session.resume"
+                | "session.context_changed"
+                | "session.model_change"
+                | "user.message"
+                | "assistant.turn_start"
+                | "assistant.message"
+                | "tool.execution_start"
+                | "external_tool.requested"
+                | "permission.requested"
+                | "human_response.recorded"
+                | "external_tool.completed"
+                | "permission.resolved"
+                | "subagent.started"
+                | "subagent.completed"
+                | "session.usage_record"
+                | "session.compaction_complete"
+                | "assistant.turn_end"
+                | "session.shutdown"
+        )
+    {
+        return;
+    }
+
+    let Ok(val) = serde_json::from_str::<Value>(line) else {
         state.parse_errors += 1;
         return;
     };
     let data = val.get("data").unwrap_or(&val);
 
-    let agent_id = val
-        .get("agentId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty());
+    let agent_id = header_agent_id;
     if let Some(agent_id) = agent_id
         && !matches!(ev_type, "subagent.started" | "subagent.completed")
     {
@@ -809,6 +1000,9 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
 
     match ev_type {
         "session.start" | "session.resume" => {
+            if state.status_hint == CopilotStatusHint::Done {
+                state.status_hint = CopilotStatusHint::Idle;
+            }
             if let Some(sid) = data.get("sessionId").and_then(Value::as_str) {
                 state.session_id = sid.to_string();
             }
@@ -956,52 +1150,29 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
             let preview = format_copilot_tool_preview(&name, args);
             record_copilot_file_access(&mut state.file_accesses, &name, args, ts);
 
+            let is_user_prompt = name == "ask_user";
             let entry = ToolPeekEntry {
                 tool_call_id: id.clone(),
                 name,
                 arg_preview: preview,
-                state: ToolPeekState::Running,
+                state: if is_user_prompt {
+                    ToolPeekState::PendingApproval
+                } else {
+                    ToolPeekState::Running
+                },
                 started_at_ms: ts,
                 duration_ms: None,
             };
+            if is_user_prompt {
+                state.pending_approval = Some(entry.clone());
+            }
             if !id.is_empty() {
                 state.open_tools.insert(id, entry.clone());
             }
             upsert_tool_peek(&mut state.tool_peek, entry);
             state.status_hint = CopilotStatusHint::Executing;
         }
-        "tool.execution_complete" => {
-            let id = data.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-            let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
-            let dur = data.get("durationMs").and_then(Value::as_u64).or_else(|| {
-                state.open_tools.get(id).and_then(|t| {
-                    if ts >= t.started_at_ms && t.started_at_ms > 0 {
-                        Some(ts - t.started_at_ms)
-                    } else {
-                        None
-                    }
-                })
-            });
-            state.open_tools.remove(id);
-            if state
-                .pending_approval
-                .as_ref()
-                .is_some_and(|p| p.tool_call_id == id)
-            {
-                state.pending_approval = None;
-            }
-            for item in &mut state.tool_peek {
-                if item.tool_call_id == id {
-                    item.state = if success {
-                        ToolPeekState::Succeeded
-                    } else {
-                        ToolPeekState::Failed
-                    };
-                    item.duration_ms = dur;
-                }
-            }
-        }
-        "external_tool.requested" | "permission.requested" => {
+        "permission.requested" => {
             let id = data
                 .get("toolCallId")
                 .or_else(|| data.get("requestId"))
@@ -1029,11 +1200,77 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
             state.pending_approval = Some(entry.clone());
             upsert_tool_peek(&mut state.tool_peek, entry);
         }
+        "external_tool.requested" => {
+            let id = data
+                .get("toolCallId")
+                .or_else(|| data.get("requestId"))
+                .and_then(Value::as_str)
+                .unwrap_or("approval")
+                .to_string();
+            let name = data
+                .get("toolName")
+                .or_else(|| data.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("approval")
+                .to_string();
+            let preview = format_copilot_tool_preview(
+                &name,
+                data.get("arguments").or_else(|| data.get("command")),
+            );
+            let has_handler = data
+                .get("hasHandler")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_approval = !has_handler && !is_host_metadata_tool(&name);
+            let entry = ToolPeekEntry {
+                tool_call_id: id.clone(),
+                name,
+                arg_preview: preview,
+                state: if is_approval {
+                    ToolPeekState::PendingApproval
+                } else {
+                    ToolPeekState::Running
+                },
+                started_at_ms: ts,
+                duration_ms: None,
+            };
+            if is_approval {
+                state.pending_approval = Some(entry.clone());
+            } else if !id.is_empty() {
+                state.open_tools.insert(id, entry.clone());
+            }
+            upsert_tool_peek(&mut state.tool_peek, entry);
+        }
         "human_response.recorded" | "external_tool.completed" | "permission.resolved" => {
-            if let Some(prev) = state.pending_approval.take() {
+            let id = data
+                .get("toolCallId")
+                .or_else(|| data.get("requestId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
+            if !id.is_empty() {
+                let dur = state.open_tools.get(id).and_then(|t| {
+                    if ts >= t.started_at_ms && t.started_at_ms > 0 {
+                        Some(ts - t.started_at_ms)
+                    } else {
+                        None
+                    }
+                });
+                complete_open_tool(state, id, success, dur);
+            }
+            if state
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| id.is_empty() || p.tool_call_id == id)
+                && let Some(prev) = state.pending_approval.take()
+            {
                 for item in &mut state.tool_peek {
                     if item.tool_call_id == prev.tool_call_id {
-                        item.state = ToolPeekState::Succeeded;
+                        item.state = if success {
+                            ToolPeekState::Succeeded
+                        } else {
+                            ToolPeekState::Failed
+                        };
                     }
                 }
             }
@@ -1132,6 +1369,11 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
                 push_bounded(&mut state.context_history, context_used, MAX_HISTORY);
             }
         }
+        "session.compaction_complete" => {
+            if data.get("success").and_then(Value::as_bool).unwrap_or(true) {
+                state.compaction_count = state.compaction_count.saturating_add(1);
+            }
+        }
         "assistant.turn_end" => {
             state.status_hint = CopilotStatusHint::Idle;
         }
@@ -1141,6 +1383,29 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
             state.open_tools.clear();
         }
         _ => {}
+    }
+}
+
+fn complete_open_tool(state: &mut CopilotEventState, id: &str, success: bool, dur: Option<u64>) {
+    state.open_tools.remove(id);
+    if state
+        .pending_approval
+        .as_ref()
+        .is_some_and(|p| p.tool_call_id == id)
+    {
+        state.pending_approval = None;
+    }
+    for item in &mut state.tool_peek {
+        if item.tool_call_id == id {
+            item.state = if success {
+                ToolPeekState::Succeeded
+            } else {
+                ToolPeekState::Failed
+            };
+            if dur.is_some() {
+                item.duration_ms = dur;
+            }
+        }
     }
 }
 
@@ -1217,6 +1482,11 @@ fn format_copilot_tool_preview(name: &str, args: Option<&Value>) -> String {
         "view" | "edit" | "create" => a.get("path").and_then(Value::as_str).map(ToOwned::to_owned),
         "grep" | "glob" => a
             .get("pattern")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        "ask_user" => a
+            .get("message")
+            .or_else(|| a.get("question"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
         _ => a

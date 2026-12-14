@@ -81,6 +81,9 @@ pub fn render_frame(
     demo: bool,
 ) {
     let area = frame.area();
+    state.sessions_table_inner = Rect::default();
+    state.detail_pane_rect = Rect::default();
+    state.narrow_tab_bar_rect = Rect::default();
     frame.render_widget(
         Paragraph::new("").style(Style::default().bg(theme.bg)),
         area,
@@ -119,9 +122,9 @@ pub fn render_frame(
     render_header(frame, root[0], snap, theme, demo);
 
     if area.width < 100 {
-        render_narrow_body(frame, root[1], snap, state, theme);
+        render_narrow_body(frame, root[1], snap, state, theme, demo);
     } else {
-        render_desktop_body(frame, root[1], snap, state, theme);
+        render_desktop_body(frame, root[1], snap, state, theme, demo);
     }
 
     render_footer(frame, root[2], snap, state, theme);
@@ -134,11 +137,13 @@ fn render_desktop_body(
     snap: &Snapshot,
     state: &mut UiState,
     theme: &Theme,
+    demo: bool,
 ) {
     let show_ctx = state.panels.context;
     let mid_panels = visible_middle_panels(state);
     let show_mid = !mid_panels.is_empty();
     let show_sessions = state.panels.sessions;
+    let loading = !demo && !state.has_collected && snap.sessions.is_empty() && snap.host.is_none();
 
     let mut v_constraints = Vec::new();
     if show_ctx {
@@ -162,7 +167,7 @@ fn render_desktop_body(
 
     let mut row_idx = 0usize;
     if show_ctx {
-        render_context_panel(frame, rows[row_idx], snap, theme);
+        render_context_panel(frame, rows[row_idx], snap, loading, theme);
         row_idx += 1;
     }
 
@@ -189,7 +194,7 @@ fn render_desktop_body(
     }
 
     if show_sessions && row_idx < rows.len() {
-        render_sessions_and_peek(frame, rows[row_idx], snap, state, theme);
+        render_sessions_and_peek(frame, rows[row_idx], snap, state, loading, theme);
     }
 }
 
@@ -199,11 +204,14 @@ fn render_narrow_body(
     snap: &Snapshot,
     state: &mut UiState,
     theme: &Theme,
+    demo: bool,
 ) {
+    let loading = !demo && !state.has_collected && snap.sessions.is_empty() && snap.host.is_none();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(8)])
         .split(area);
+    state.narrow_tab_bar_rect = chunks[0];
 
     let tab_style = |active: bool| {
         if active {
@@ -237,7 +245,7 @@ fn render_narrow_body(
     let body = chunks[1];
     match state.narrow_tab {
         NarrowTab::Work => {
-            render_sessions_and_peek(frame, body, snap, state, theme);
+            render_sessions_and_peek(frame, body, snap, state, loading, theme);
         }
         NarrowTab::Usage => {
             let ctx_h = (7i16 + state.narrow_zoom as i16).clamp(4, 12) as u16;
@@ -249,7 +257,7 @@ fn render_narrow_body(
                     Constraint::Min(6),
                 ])
                 .split(body);
-            render_context_panel(frame, split[0], snap, theme);
+            render_context_panel(frame, split[0], snap, loading, theme);
             render_quota_panel(frame, split[1], snap, theme);
             render_tokens_panel(frame, split[2], snap, theme);
         }
@@ -305,9 +313,11 @@ pub async fn run_tui(
     mut opts: TuiRunOptions<'_>,
     mut snap_rx: watch::Receiver<Arc<Snapshot>>,
     manual_refresh_tx: Option<mpsc::Sender<()>>,
+    config_tx: Option<watch::Sender<AppConfig>>,
     stop_tx: Option<watch::Sender<bool>>,
 ) -> Result<(), AgentTopError> {
     let mut state = UiState::from_config(&opts.config, opts.theme_override, opts.bell_override);
+    state.has_collected = opts.demo;
     let mut theme = Theme::by_name(&state.theme_name)?;
     let mut bell_tracker = ApprovalBellTracker::new();
     let jump_registry = Arc::new(JumpRegistry::new());
@@ -368,6 +378,14 @@ pub async fn run_tui(
                             theme = t;
                         }
                     }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        action = state.handle_mouse(mouse, &current_snap);
+                        if theme.name != state.theme_name
+                            && let Ok(t) = Theme::by_name(&state.theme_name)
+                        {
+                            theme = t;
+                        }
+                    }
                     Some(Ok(Event::Resize(_, _))) => {}
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => {
@@ -377,6 +395,7 @@ pub async fn run_tui(
             }
             changed = snap_rx.changed() => {
                 if changed.is_ok() {
+                    state.has_collected = true;
                     let previous_snap = std::mem::replace(&mut current_snap, snap_rx.borrow().clone());
                     let previous = state.selected_row(&previous_snap);
                     state.reconcile_selection(&current_snap, previous);
@@ -413,6 +432,14 @@ pub async fn run_tui(
                             theme = t;
                         }
                     }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        action = state.handle_mouse(mouse, &current_snap);
+                        if theme.name != state.theme_name
+                            && let Ok(t) = Theme::by_name(&state.theme_name)
+                        {
+                            theme = t;
+                        }
+                    }
                     Some(Ok(Event::Resize(_, _))) => {}
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => {
@@ -422,6 +449,7 @@ pub async fn run_tui(
             }
             changed = snap_rx.changed() => {
                 if changed.is_ok() {
+                    state.has_collected = true;
                     let previous_snap = std::mem::replace(&mut current_snap, snap_rx.borrow().clone());
                     let previous = state.selected_row(&previous_snap);
                     state.reconcile_selection(&current_snap, previous);
@@ -453,6 +481,9 @@ pub async fn run_tui(
             }
             UiAction::SaveConfig => {
                 state.apply_to_config(&mut opts.config);
+                if let Some(tx) = &config_tx {
+                    let _ = tx.send(opts.config.clone());
+                }
                 if let Err(e) = opts.config.save_preserving_comments(opts.config_path) {
                     state.status_message = Some(format!("Config save failed: {e}"));
                 }

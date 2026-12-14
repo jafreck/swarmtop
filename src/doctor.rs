@@ -11,7 +11,7 @@ use crate::sys::sanitize::abbreviate_home;
 /// schema-drift, memory-metric capability, and jumper diagnostic report.
 pub fn run_doctor(config: &AppConfig) -> String {
     let mut state = CollectorState::new(config, 2000);
-    let pass = state.collect_pass(&SlowCaches::default(), true);
+    let pass = state.collect_pass_with_options(&SlowCaches::default(), true, false);
     let ctx = ProviderContext {
         procs: &pass.last_process_table,
         now_ms: now_ms(),

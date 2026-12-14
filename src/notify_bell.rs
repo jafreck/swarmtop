@@ -83,6 +83,18 @@ impl ApprovalBellTracker {
         self.emitted_approvals
             .retain(|(p, sid, _)| live_keys.contains(&(p.clone(), sid.clone())));
 
+        // Clear stale `last_ringing` once that session exits or is no longer awaiting approval
+        if let Some(last) = &self.last_ringing {
+            let still_waiting = snapshot.sessions.iter().any(|s| {
+                s.provider == last.provider
+                    && s.session_id == last.session_id
+                    && s.status == SessionStatus::WaitingForApproval
+            });
+            if !still_waiting {
+                self.last_ringing = None;
+            }
+        }
+
         // If no session ever transitioned yet, point `last_ringing` at any current approval session
         if self.last_ringing.is_none()
             && let Some(s) = snapshot
@@ -109,9 +121,11 @@ impl ApprovalBellTracker {
 
     pub fn find_session_index(&self, sessions: &[AgentSession]) -> Option<usize> {
         if let Some(alert) = &self.last_ringing
-            && let Some(idx) = sessions
-                .iter()
-                .position(|s| s.provider == alert.provider && s.session_id == alert.session_id)
+            && let Some(idx) = sessions.iter().position(|s| {
+                s.provider == alert.provider
+                    && s.session_id == alert.session_id
+                    && s.status == SessionStatus::WaitingForApproval
+            })
         {
             return Some(idx);
         }

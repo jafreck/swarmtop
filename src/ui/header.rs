@@ -15,8 +15,15 @@ pub fn render_header(
     theme: &Theme,
     demo: bool,
 ) {
+    let narrow = area.width < 95;
+    let very_narrow = area.width < 72;
+
     let mut spans = vec![Span::styled(
-        format!(" swarmtop v{}", env!("CARGO_PKG_VERSION")),
+        if very_narrow {
+            " swarmtop".to_string()
+        } else {
+            format!(" swarmtop v{}", env!("CARGO_PKG_VERSION"))
+        },
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
@@ -44,16 +51,20 @@ pub fn render_header(
             format!("{:4.1}%", host.cpu_percent),
             Style::default().fg(cpu_color).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(" RAM ", Style::default().fg(theme.muted)));
-        spans.push(Span::styled(
-            format!(
-                "{}/{}",
-                format_bytes(host.mem_used_bytes),
-                format_bytes(host.mem_total_bytes)
-            ),
-            Style::default().fg(mem_color),
-        ));
-        if let Some(load) = host.load_avg_1m {
+        if !very_narrow {
+            spans.push(Span::styled(" RAM ", Style::default().fg(theme.muted)));
+            let ram_str = if narrow {
+                format_bytes(host.mem_used_bytes)
+            } else {
+                format!(
+                    "{}/{}",
+                    format_bytes(host.mem_used_bytes),
+                    format_bytes(host.mem_total_bytes)
+                )
+            };
+            spans.push(Span::styled(ram_str, Style::default().fg(mem_color)));
+        }
+        if !narrow && let Some(load) = host.load_avg_1m {
             spans.push(Span::styled(
                 format!(" load {load:.2}"),
                 Style::default().fg(theme.muted),
@@ -64,7 +75,11 @@ pub fn render_header(
     let agg = &snap.aggregate;
     spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
     spans.push(Span::styled(
-        format!("{}/{} active", agg.active_sessions, agg.total_sessions),
+        if very_narrow {
+            format!("{}/{}", agg.active_sessions, agg.total_sessions)
+        } else {
+            format!("{}/{} active", agg.active_sessions, agg.total_sessions)
+        },
         Style::default()
             .fg(if agg.active_sessions > 0 {
                 theme.ok
@@ -74,18 +89,20 @@ pub fn render_header(
             .add_modifier(Modifier::BOLD),
     ));
 
-    spans.push(Span::styled(" │ Σ ", Style::default().fg(theme.border)));
-    spans.push(Span::styled(
-        format_bytes(agg.total_tree_mem_bytes),
-        Style::default().fg(theme.fg),
-    ));
+    if !very_narrow {
+        spans.push(Span::styled(" │ Σ ", Style::default().fg(theme.border)));
+        spans.push(Span::styled(
+            format_bytes(agg.total_tree_mem_bytes),
+            Style::default().fg(theme.fg),
+        ));
+    }
 
     spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
     spans.push(Span::styled(
         format_usd(agg.total_cost_usd),
         Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
     ));
-    if agg.burn_rate_usd_per_hour > 0.005 {
+    if !narrow && agg.burn_rate_usd_per_hour > 0.005 {
         spans.push(Span::styled(
             format!(" ({}/h)", format_usd(agg.burn_rate_usd_per_hour)),
             Style::default().fg(theme.muted),
@@ -93,8 +110,13 @@ pub fn render_header(
     }
 
     if agg.waiting_approval_sessions > 0 {
+        let label = if very_narrow {
+            format!(" [🔔{}]", agg.waiting_approval_sessions)
+        } else {
+            format!("  [🔔 {} waiting]", agg.waiting_approval_sessions)
+        };
         spans.push(Span::styled(
-            format!("  [🔔 {} waiting]", agg.waiting_approval_sessions),
+            label,
             Style::default()
                 .fg(theme.approval)
                 .add_modifier(Modifier::BOLD),
@@ -102,8 +124,13 @@ pub fn render_header(
     }
 
     if !snap.schema_drift.is_empty() {
+        let label = if very_narrow {
+            format!(" [⚠{}]", snap.schema_drift.len())
+        } else {
+            format!("  [⚠ drift({})]", snap.schema_drift.len())
+        };
         spans.push(Span::styled(
-            format!("  [⚠ drift({})]", snap.schema_drift.len()),
+            label,
             Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
         ));
     }

@@ -28,6 +28,22 @@ impl OrphanPortTracker {
         Self::default()
     }
 
+    /// Forget tracked provenance for a provider when the user hides it in configuration
+    /// so its still-running child servers are not misclassified as orphaned.
+    pub fn drop_provider(&mut self, provider_id: &str) {
+        let mut dropped_keys = Vec::new();
+        self.observed_descendant_ports.retain(|k, rec| {
+            let keep = !rec.owner_session_key.0.eq_ignore_ascii_case(provider_id);
+            if !keep {
+                dropped_keys.push(*k);
+            }
+            keep
+        });
+        for k in dropped_keys {
+            self.orphans.remove(&k);
+        }
+    }
+
     pub fn update(
         &mut self,
         sessions: &[AgentSession],
