@@ -1,9 +1,10 @@
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, DocumentMut, Item, Value};
+use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
 use crate::error::AgentTopError;
 
@@ -87,51 +88,61 @@ impl AppConfig {
 
     /// Comment-preserving atomic TOML persistence using `toml_edit`.
     pub fn save_preserving_comments(&self, path: &Path) -> Result<(), AgentTopError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let mut doc: DocumentMut = if path.exists() {
-            let existing = fs::read_to_string(path)?;
-            existing
-                .parse::<DocumentMut>()
-                .unwrap_or_else(|_| default_commented_doc())
-        } else {
-            default_commented_doc()
+        let mut doc = match fs::read_to_string(path) {
+            Ok(existing) => {
+                // A user may have edited the file since startup. Validate its schema as
+                // well as its TOML syntax before changing any of it.
+                toml::from_str::<Self>(&existing)
+                    .map_err(|e| AgentTopError::Config(format!("{}: {e}", path.display())))?;
+                existing
+                    .parse::<DocumentMut>()
+                    .map_err(|e| AgentTopError::Config(format!("{}: {e}", path.display())))?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => default_commented_doc(),
+            Err(e) => return Err(e.into()),
         };
 
-        doc["theme"] = Item::Value(Value::from(self.theme.as_str()));
-        doc["bell"] = Item::Value(Value::from(self.bell));
-        doc["tmux_passthrough"] = Item::Value(Value::from(self.tmux_passthrough));
-        doc["hide_mcp_in_sessions"] = Item::Value(Value::from(self.hide_mcp_in_sessions));
-        doc["hide_completed_subagents"] = Item::Value(Value::from(self.hide_completed_subagents));
-
-        let mut hidden_arr = Array::new();
-        for a in &self.hidden_agents {
-            hidden_arr.push(a.as_str());
+        let table = doc.as_table_mut();
+        if table.get("theme").and_then(Item::as_str) != Some(&self.theme) {
+            set_value(table, "theme", self.theme.as_str().into());
         }
-        doc["hidden_agents"] = Item::Value(Value::Array(hidden_arr));
-
-        if !self.claude_config_dirs.is_empty() || doc.contains_key("claude_config_dirs") {
-            let mut dirs_arr = Array::new();
-            for d in &self.claude_config_dirs {
-                dirs_arr.push(d.to_string_lossy().as_ref());
-            }
-            doc["claude_config_dirs"] = Item::Value(Value::Array(dirs_arr));
+        set_value(table, "bell", self.bell.into());
+        set_value(table, "tmux_passthrough", self.tmux_passthrough.into());
+        set_value(
+            table,
+            "hide_mcp_in_sessions",
+            self.hide_mcp_in_sessions.into(),
+        );
+        set_value(
+            table,
+            "hide_completed_subagents",
+            self.hide_completed_subagents.into(),
+        );
+        set_strings(table, "hidden_agents", self.hidden_agents.iter());
+        if !self.claude_config_dirs.is_empty() || table.contains_key("claude_config_dirs") {
+            set_strings(
+                table,
+                "claude_config_dirs",
+                self.claude_config_dirs.iter().map(|p| p.to_string_lossy()),
+            );
         }
 
-        if !doc.contains_key("panels") {
-            doc["panels"] = Item::Table(toml_edit::Table::new());
-        }
-        if let Some(panels) = doc["panels"].as_table_mut() {
-            panels["context"] = Item::Value(Value::from(self.panels.context));
-            panels["quota"] = Item::Value(Value::from(self.panels.quota));
-            panels["tokens"] = Item::Value(Value::from(self.panels.tokens));
-            panels["projects"] = Item::Value(Value::from(self.panels.projects));
-            panels["ports"] = Item::Value(Value::from(self.panels.ports));
-            panels["sessions"] = Item::Value(Value::from(self.panels.sessions));
-            panels["mcp"] = Item::Value(Value::from(self.panels.mcp));
-            panels["peek"] = Item::Value(Value::from(self.panels.peek));
+        let panels = table
+            .entry("panels")
+            .or_insert(Item::Table(toml_edit::Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| AgentTopError::Config("panels must be a table".into()))?;
+        for (key, enabled) in [
+            ("context", self.panels.context),
+            ("quota", self.panels.quota),
+            ("tokens", self.panels.tokens),
+            ("projects", self.panels.projects),
+            ("ports", self.panels.ports),
+            ("sessions", self.panels.sessions),
+            ("mcp", self.panels.mcp),
+            ("peek", self.panels.peek),
+        ] {
+            set_value(panels, key, enabled.into());
         }
 
         atomic_write_string(path, &doc.to_string())
@@ -142,6 +153,43 @@ impl AppConfig {
             .hidden_agents
             .iter()
             .any(|h| h.eq_ignore_ascii_case(provider_id))
+    }
+}
+
+fn set_value(table: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+        *value.decor_mut() = old.decor().clone();
+        *old = value;
+    } else {
+        table.insert(key, Item::Value(value));
+    }
+}
+
+fn set_strings(
+    table: &mut dyn TableLike,
+    key: &str,
+    values: impl IntoIterator<Item = impl AsRef<str>>,
+) {
+    if let Some(array) = table.get_mut(key).and_then(Item::as_array_mut) {
+        // Keep the quoting and comments belonging to retained entries, including
+        // when an entry is removed or moved. Keep the array's own trailing decor.
+        let mut old = array.clone();
+        array.clear();
+        for value in values {
+            let value = value.as_ref();
+            let index = old.iter().position(|v| v.as_str() == Some(value));
+            if let Some(index) = index {
+                array.push_formatted(old.remove(index));
+            } else {
+                array.push(value);
+            }
+        }
+    } else {
+        let array: Array = values
+            .into_iter()
+            .map(|v| Value::from(v.as_ref()))
+            .collect();
+        table.insert(key, Item::Value(array.into()));
     }
 }
 
@@ -173,19 +221,66 @@ peek = true
 }
 
 pub fn atomic_write_string(path: &Path, contents: &str) -> Result<(), AgentTopError> {
+    atomic_write_with_mode(path, contents, None)
+}
+
+pub(crate) fn new_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub(crate) fn atomic_write_with_mode(
+    path: &Path,
+    contents: &str,
+    unix_mode: Option<u32>,
+) -> Result<(), AgentTopError> {
     let parent = path
         .parent()
         .ok_or_else(|| AgentTopError::Config("Config path has no parent directory".into()))?;
     fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.toml");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    let mut f = fs::File::create(&tmp_path)?;
-    f.write_all(contents.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    #[cfg(unix)]
+    let mode = if let Some(mode) = unix_mode {
+        mode
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::metadata(path) {
+            Ok(existing) => existing.permissions().mode() & 0o777,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0o600,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (tmp_path, mut file) = loop {
+        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".swarmtop-write-{}-{n}", std::process::id()));
+        match new_private_file(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| {
+        file.write_all(contents.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp_path);
+    }
+    result.map_err(Into::into)
 }
