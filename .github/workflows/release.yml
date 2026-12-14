@@ -69,7 +69,7 @@ jobs:
                   "x86_64-pc-windows-msvc",
               ],
           }
-          with open("release-manifest.json", "w") as f:
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "release-manifest.json"), "w") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
 
@@ -78,7 +78,7 @@ jobs:
               out.write(f"version={version}\n")
               out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
           PY
-          cat release-manifest.json
+          cat "$RUNNER_TEMP/release-manifest.json"
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -101,7 +101,7 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: release-manifest
-          path: release-manifest.json
+          path: ${{ runner.temp }}/release-manifest.json
           if-no-files-found: error
 
   build:
