@@ -9,11 +9,11 @@ use crate::ui::state::{ActiveModal, UiState};
 use crate::ui::widgets::notch_block;
 
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut UiState, theme: &Theme) {
-    match state.modal.clone() {
+    match &state.modal {
         ActiveModal::None => {}
         ActiveModal::View => render_view_modal(frame, area, state, theme),
-        ActiveModal::Theme { cursor, .. } => render_theme_modal(frame, area, cursor, theme),
-        ActiveModal::Config { cursor } => render_config_modal(frame, area, state, cursor, theme),
+        ActiveModal::Theme { cursor, .. } => render_theme_modal(frame, area, *cursor, theme),
+        ActiveModal::Config { cursor } => render_config_modal(frame, area, state, *cursor, theme),
         ActiveModal::Help => render_help_modal(frame, area, state, theme),
         ActiveModal::ConfirmKillSession {
             pid,
@@ -23,13 +23,13 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut UiState, th
         } => render_confirm_kill_session(
             frame,
             area,
-            pid,
-            &project_name,
-            shared_session_count,
+            *pid,
+            project_name,
+            *shared_session_count,
             theme,
         ),
-        ActiveModal::ConfirmKillOrphans { count } => {
-            render_confirm_kill_orphans(frame, area, count, theme)
+        ActiveModal::ConfirmKillOrphans { targets } => {
+            render_confirm_kill_orphans(frame, area, targets.len(), theme)
         }
     }
 }
@@ -348,7 +348,7 @@ fn render_confirm_kill_orphans(frame: &mut Frame<'_>, area: Rect, count: usize, 
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!(" Terminate {count} orphaned listening port process(es)? [y/N]"),
+            format!(" Terminate {count} orphan process(es)? [y/N]"),
             Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
         )),
     ];

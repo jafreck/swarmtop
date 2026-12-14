@@ -30,7 +30,7 @@ use crate::error::AgentTopError;
 use crate::jump::{JumpOutcome, JumpRegistry, JumpTarget};
 use crate::model::Snapshot;
 use crate::notify_bell::{ApprovalBellTracker, emit_bell_and_osc9};
-use crate::sys::default_process_inspector;
+use crate::sys::{ProcessTable, default_process_inspector};
 use crate::theme::Theme;
 
 use self::footer::render_footer;
@@ -41,7 +41,7 @@ use self::panels::{
     render_quota_panel, render_tokens_panel,
 };
 use self::sessions::render_sessions_and_peek;
-use self::state::{NarrowTab, SessionRow, UiAction, UiState};
+use self::state::{NarrowTab, OrphanTargets, SessionRow, UiAction, UiState, orphan_targets};
 
 /// RAII guard restoring terminal mode cleanly on exit or panic.
 struct TerminalGuard {
@@ -541,33 +541,31 @@ pub async fn run_tui(
                     }
                 }
             }
-            UiAction::KillAllOrphans => {
+            UiAction::KillOrphans(targets) => {
                 if opts.demo {
                     state.status_message = Some("Demo mode: skipped orphan kill".into());
                 } else {
-                    let targets: Vec<(u32, u64)> = current_snap
-                        .orphan_ports
-                        .iter()
-                        .map(|o| (o.pid, o.process_start_ms))
-                        .collect();
+                    let snapshots = snap_rx.clone();
+                    let requested = targets.len();
                     let res = tokio::task::spawn_blocking(move || {
                         let mut insp = default_process_inspector();
                         let table = insp.snapshot_processes();
-                        let mut ok_count = 0usize;
-                        for (pid, start_ms) in targets {
-                            if insp.kill_pid(pid, start_ms, &table).is_ok() {
-                                ok_count += 1;
-                            }
-                        }
-                        ok_count
+                        let latest = Arc::clone(&snapshots.borrow());
+                        terminate_confirmed_orphans(targets, &latest, &table, |pid, start_ms| {
+                            insp.kill_pid(pid, start_ms, &table).is_ok()
+                        })
                     })
                     .await;
-                    if let Ok(n) = res {
-                        state.status_message = Some(format!("Terminated {n} orphan process(es)"));
-                        if let Some(tx) = &manual_refresh_tx {
-                            let _ = tx.try_send(());
+                    state.status_message = Some(match res {
+                        Ok(Some(n)) => {
+                            if let Some(tx) = &manual_refresh_tx {
+                                let _ = tx.try_send(());
+                            }
+                            format!("Termination requested for {n} of {requested} orphan processes")
                         }
-                    }
+                        Ok(None) => "Orphan processes changed; press X to review again".into(),
+                        Err(e) => format!("Orphan kill task error: {e}"),
+                    });
                 }
             }
         }
@@ -579,6 +577,27 @@ pub async fn run_tui(
         let _ = tx.send(true);
     }
     Ok(())
+}
+
+fn terminate_confirmed_orphans(
+    targets: OrphanTargets,
+    latest: &Snapshot,
+    table: &ProcessTable,
+    mut terminate: impl FnMut(u32, u64) -> bool,
+) -> Option<usize> {
+    if targets != orphan_targets(latest) {
+        return None;
+    }
+
+    // Orphan provenance uses OS start times, not approximate session timestamps.
+    Some(
+        targets
+            .into_iter()
+            .filter(|&(pid, start)| {
+                table.get(pid).is_some_and(|p| p.start_time_ms == start) && terminate(pid, start)
+            })
+            .count(),
+    )
 }
 
 fn draw_tui(
@@ -622,5 +641,94 @@ fn apply_jump_outcome(state: &mut UiState, outcome: JumpOutcome) -> bool {
             state.status_message = Some(format!("Jump via {via} failed: {reason}"));
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::OrphanPort;
+    use crate::sys::ProcessInfo;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn snapshot(listeners: &[(u32, u64, u16)]) -> Snapshot {
+        let mut snap = Snapshot::empty(1000);
+        snap.orphan_ports = listeners
+            .iter()
+            .map(|&(pid, process_start_ms, port)| OrphanPort {
+                pid,
+                process_start_ms,
+                port,
+                command: String::new(),
+                last_project_name: String::new(),
+                orphaned_since_ms: 0,
+            })
+            .collect();
+        snap
+    }
+
+    fn confirm(opened: &Snapshot, refreshed: &Snapshot) -> OrphanTargets {
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let mut state = UiState::from_config(&AppConfig::default(), None, None);
+        state.handle_key(key('X'), opened);
+        let UiAction::KillOrphans(targets) = state.handle_key(key('y'), refreshed) else {
+            panic!("expected confirmation");
+        };
+        targets
+    }
+
+    #[test]
+    fn orphan_confirmation_refuses_replaced_disjoint_or_expanded_target_sets() {
+        let opened = snapshot(&[(42, 1000, 8000)]);
+        for latest in [
+            snapshot(&[]),
+            snapshot(&[(43, 1000, 8000)]),
+            snapshot(&[(42, 1001, 8000)]),
+            snapshot(&[(42, 1000, 8000), (43, 1000, 9000)]),
+        ] {
+            let targets = confirm(&opened, &latest);
+            assert_eq!(
+                terminate_confirmed_orphans(
+                    targets,
+                    &latest,
+                    &ProcessTable::default(),
+                    |_, _| panic!("stale confirmation")
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn orphan_confirmation_deduplicates_ports_and_skips_reused_live_pid() {
+        let opened = snapshot(&[(42, 1000, 8000), (42, 1000, 8001), (43, 2000, 9000)]);
+        let latest = snapshot(&[(43, 2000, 9000), (42, 1000, 8001)]);
+        let process = |pid, start_time_ms| ProcessInfo {
+            pid,
+            start_time_ms,
+            ppid: 0,
+            uid: None,
+            comm: String::new(),
+            exe: String::new(),
+            cmdline: String::new(),
+            cwd: String::new(),
+            rss_bytes: 0,
+            tty: None,
+        };
+        let table = ProcessTable::from_processes(vec![process(42, 1000), process(43, 2001)]);
+        let mut calls = Vec::new();
+        assert_eq!(
+            terminate_confirmed_orphans(
+                confirm(&opened, &latest),
+                &latest,
+                &table,
+                |pid, start| {
+                    calls.push((pid, start));
+                    true
+                }
+            ),
+            Some(1)
+        );
+        assert_eq!(calls, [(42, 1000)]);
     }
 }

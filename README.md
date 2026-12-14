@@ -83,7 +83,13 @@ swarmtop --help          # All command-line options
 | `+` / `-` | Adjust narrow-layout panel sizes |
 | `x` / `X` | Confirm termination of a session / orphan port processes |
 
+WezTerm jumps prefer an exact process ID. Without one, the working directory
+must match exactly one pane.
+
 Termination requires an explicit `y`; `Enter`, `n`, `Esc`, or `q` cancels.
+`X` counts each orphan process once, even if it listens on multiple ports.
+If the set of orphan processes changes before confirmation, press `X` to review
+the new set; the old confirmation does not apply.
 Subagents without independent PIDs cannot be terminated individually; select
 their parent session to terminate the host.
 
