@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { isReleaseRun, verifyRelease } = require('./verify-release.cjs');
+const { isReleaseRun, verifyRelease, verifyMacosBuild } = require('./verify-release.cjs');
 
 function fixture() {
   return {
@@ -90,4 +90,34 @@ test('prereleases are ineligible before source lookups', async () => {
   f.manifest.announcement_is_prerelease = true;
   f.github = null;
   assert.equal(await verifyRelease(f), null);
+});
+
+test('optional Mac publication requires a successful native job built from the same tag and commit', () => {
+  const mac = () => ({
+    run: { ...fixture().run, path: '.github/workflows/macos.yml', conclusion: 'failure' },
+    jobs: [{ name: 'Native macOS (aarch64-apple-darwin)', status: 'completed', conclusion: 'success' }],
+    repository: 'jafreck/swarmtop',
+    sha: 'abc123',
+    tag: 'v0.1.0',
+    target: 'aarch64-apple-darwin',
+  });
+  assert.doesNotThrow(() => verifyMacosBuild(mac()), 'Another Mac architecture may be unavailable');
+  const retry = mac();
+  retry.run.event = 'workflow_dispatch';
+  assert.doesNotThrow(() => verifyMacosBuild(retry));
+  for (const mutate of [
+    f => { f.run.event = 'pull_request'; },
+    f => { f.run.head_branch = 'main'; },
+    f => { f.run.head_sha = 'other'; },
+    f => { f.run.path = '.github/workflows/ci.yml'; },
+    f => { f.run.head_repository.full_name = 'fork/swarmtop'; },
+    f => { f.jobs[0].conclusion = 'failure'; },
+    f => { f.jobs[0].status = 'queued'; },
+    f => { f.target = 'x86_64-pc-windows-msvc'; },
+    f => { f.jobs = []; },
+  ]) {
+    const f = mac();
+    mutate(f);
+    assert.throws(() => verifyMacosBuild(f));
+  }
 });

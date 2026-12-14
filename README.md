@@ -15,11 +15,13 @@ subagent cost field means pricing is unavailable, not zero spend.
 
 Registry packages and installers become available with the first published release.
 
-### Homebrew (macOS and Linux)
+### Homebrew (Linux)
 
 ```sh
 brew install jafreck/tap/swarmtop
 ```
+
+For macOS, use Cargo or a release download when available.
 
 ### Cargo
 
@@ -37,8 +39,9 @@ Install the native executable with [pipx](https://pipx.pypa.io/):
 pipx install swarmtop
 ```
 
-Or use `pip install swarmtop` inside a virtual environment. Prebuilt wheels support
-macOS and Linux (x86-64/ARM64), and Windows (x86-64); source installs require Rust.
+Or use `pip install swarmtop` inside a virtual environment. Required release wheels
+cover Linux (x86-64/ARM64) and Windows (x86-64). macOS wheels are best effort; when
+absent, installation builds from source and requires Rust and Xcode Command Line Tools.
 
 ### npm
 
@@ -46,11 +49,15 @@ macOS and Linux (x86-64/ARM64), and Windows (x86-64); source installs require Ru
 npm install -g swarmtop
 ```
 
+The npm installer currently supports Linux and Windows. Use Cargo on macOS.
+
 ### Release downloads
 
 Download a prebuilt archive and its checksum from
 [GitHub Releases](https://github.com/jafreck/swarmtop/releases), verify the checksum,
 and place the executable on your `PATH`.
+macOS archives are added separately when a native build is available; their
+availability does not block Linux or Windows releases.
 
 ### From source
 

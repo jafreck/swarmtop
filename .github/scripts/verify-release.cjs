@@ -35,4 +35,17 @@ async function verifyRelease({ run, manifest, repository, defaultBranch, github 
   return { sha: commit.sha, version };
 }
 
-module.exports = { isReleaseRun, verifyRelease };
+function verifyMacosBuild({ run, jobs, repository, sha, tag, target }) {
+  assert.equal(repository, 'jafreck/swarmtop');
+  assert.equal(run.repository?.full_name, repository);
+  assert.equal(run.head_repository?.full_name, repository);
+  assert.equal(run.path, '.github/workflows/macos.yml');
+  assert(['push', 'workflow_dispatch'].includes(run.event), 'Not a Mac tag build');
+  assert.equal(run.head_branch, tag, 'Mac build is not for the release tag');
+  assert.equal(run.head_sha, sha, 'Mac build source differs from the release');
+  assert(['aarch64-apple-darwin', 'x86_64-apple-darwin'].includes(target), 'Unsupported Mac target');
+  const job = jobs.find(job => job.name === `Native macOS (${target})`);
+  assert(job && job.status === 'completed' && job.conclusion === 'success', 'Selected native Mac job did not pass');
+}
+
+module.exports = { isReleaseRun, verifyRelease, verifyMacosBuild };

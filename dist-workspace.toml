@@ -6,8 +6,6 @@ cargo-dist-version = "0.33.1"
 ci = ["github"]
 installers = ["shell", "powershell", "homebrew", "npm"]
 targets = [
-  "aarch64-apple-darwin",
-  "x86_64-apple-darwin",
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
@@ -17,12 +15,11 @@ tap = "jafreck/homebrew-tap"
 publish-jobs = []
 post-announce-jobs = ["./dispatch-publishing"]
 local-artifacts-jobs = ["./ci", "./build-pypi"]
-pr-run-mode = "upload"
+pr-run-mode = "plan"
+create-release = false
 github-custom-job-permissions = { dispatch-publishing = { actions = "write" } }
 
 [dist.github-custom-runners]
-x86_64-apple-darwin = "macos-15-intel"
-aarch64-apple-darwin = "macos-15"
 aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"
 
 # Use readable release refs here; actions.lock records their immutable commits.
