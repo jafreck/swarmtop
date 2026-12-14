@@ -40,6 +40,7 @@ pub fn render_footer(
             ("/", "filter"),
             ("s", "sort"),
             ("T", "tree"),
+            ("d", "done"),
             ("p", "peek"),
             ("v", "view"),
             ("t", "theme"),

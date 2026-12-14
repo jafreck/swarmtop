@@ -74,9 +74,9 @@ swarmtop --help          # All command-line options
 
 | Key | Action |
 |---|---|
-| `↑` / `↓`, `k` / `j` | Select a session or menu item |
-| `Home` / `End`, `g` / `G` | First / last session or menu item |
-| `Enter` | Jump to the selected session's terminal |
+| `↑` / `↓`, `k` / `j` | Select a session, subagent, or menu item; scrolls to keep selection visible |
+| `Home` / `End`, `g` / `G` | First / last agent row or menu item |
+| `Enter` | Jump to the selected session's terminal (parent terminal for subagents) |
 | `/` | Filter sessions; `Enter` applies, `Esc` clears |
 | `Esc` | Clear filter or close/cancel a dialog |
 | `q` | Quit; close/cancel a dialog when one is open |
@@ -85,6 +85,7 @@ swarmtop --help          # All command-line options
 | `r` / `F5` | Refresh |
 | `s` | Cycle sort: status, cost, memory, context, tokens |
 | `T` | Expand/collapse subagent trees |
+| `d` | Hide/show completed subagents; saved in configuration, shown by default |
 | `b` | Jump to the last session awaiting approval |
 | `p` / `8` | Toggle tool-call detail |
 | `l` / `f` | Switch timeline/chat or file-audit detail |
@@ -99,6 +100,8 @@ swarmtop --help          # All command-line options
 | `x` / `X` | Confirm termination of a session / orphan port processes |
 
 Termination requires an explicit `y`; `Enter`, `n`, `Esc`, or `q` cancels.
+Subagents without independent PIDs cannot be terminated individually; select
+their parent session to terminate the host.
 
 ## Privacy
 

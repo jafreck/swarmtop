@@ -126,8 +126,10 @@ fn config_toml_edit_preserves_comments_and_unknown_keys() {
     .unwrap();
 
     let mut cfg = AppConfig::load(&cfg_path).unwrap();
+    assert!(!cfg.hide_completed_subagents);
     cfg.theme = "dracula".to_string();
     cfg.bell = true;
+    cfg.hide_completed_subagents = true;
     cfg.save_preserving_comments(&cfg_path).unwrap();
 
     let saved = fs::read_to_string(&cfg_path).unwrap();
@@ -135,4 +137,5 @@ fn config_toml_edit_preserves_comments_and_unknown_keys() {
     assert!(saved.contains("custom_user_key = \"keep-me\""));
     assert!(saved.contains("theme = \"dracula\""));
     assert!(saved.contains("bell = true"));
+    assert!(AppConfig::load(&cfg_path).unwrap().hide_completed_subagents);
 }

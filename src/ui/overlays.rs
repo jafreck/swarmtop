@@ -140,7 +140,7 @@ fn render_config_modal(
     cursor: usize,
     theme: &Theme,
 ) {
-    let rect = centered_rect(48, 12, area);
+    let rect = centered_rect(48, 13, area);
     frame.render_widget(Clear, rect);
     let block = notch_block(None, "configuration", true, theme);
     let inner = block.inner(rect);
@@ -167,6 +167,10 @@ fn render_config_modal(
         (
             "Enable GitHub Copilot CLI (GH)",
             !state.hidden_agents.iter().any(|a| a == "copilot"),
+        ),
+        (
+            "Hide completed subagents (d)",
+            state.hide_completed_subagents,
         ),
     ];
 
@@ -221,10 +225,11 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
             Style::default().fg(theme.fg),
         )),
         Line::from(""),
-        Line::from("  ↑/↓ or j/k    Select session         Enter   Jump to terminal"),
-        Line::from("  Home/g End/G  First / last session   PgUp/Dn Scroll detail pane"),
+        Line::from("  ↑/↓ or j/k    Select agent row       Enter   Jump to parent terminal"),
+        Line::from("  Home/g End/G  First / last row       PgUp/Dn Scroll detail pane"),
         Line::from("  b             Jump to last approval   /      Filter sessions"),
         Line::from("  s             Cycle sort column       T      Toggle subagent tree"),
+        Line::from("  d             Hide/show completed subagents (saved)"),
         Line::from("  p / 8         Toggle Tool-Call Peek   l / f  Timeline / File audit"),
         Line::from("  [ / ]         Scroll detail pane      1-7    Toggle panels"),
         Line::from("  v / t / c     View / Theme / Config   r/F5   Force refresh"),
