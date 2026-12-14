@@ -4,11 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  workflow_call:
-    inputs:
-      plan:
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -31,6 +26,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -44,10 +41,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test suite
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Provably Offline Gate (ZERO HTTP crates in cargo tree)
         shell: bash
@@ -63,6 +60,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@1.89
@@ -78,19 +77,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo package --locked
 
-  publishing:
-    name: Test publishing eligibility
+  release-scripts:
+    name: Test release & installer scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: "24"
-      - run: node --test .github/scripts/verify-release.test.cjs
+      - run: node --test .github/scripts/*.test.cjs
 
   actions-lockfile:
     name: Verify Actions lockfile
@@ -101,10 +104,33 @@ jobs:
           persist-credentials: false
       - uses: github/gh-actions-lock@verify/v0.5.1
 
-  python-package:
+  python-smoke:
     name: Python packaging smoke test
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/build-pypi.yml
-    with:
-      plan: ""
-      smoke-only: true
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Build Linux wheel
+        uses: PyO3/maturin-action@v1.51.0
+        with:
+          target: x86_64-unknown-linux-gnu
+          args: --profile dist --locked --out dist
+          manylinux: "2014"
+      - name: Build source distribution
+        uses: PyO3/maturin-action@v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+      - name: Smoke-test installed wheel
+        run: |
+          python -m pip install --no-index --find-links dist --only-binary=:all: swarmtop
+          swarmtop --version
+          swarmtop --demo --once
+          swarmtop --demo --json | python -c "import json,sys; s=json.load(sys.stdin); assert s['schema_version'] == 1 and len(s['sessions']) == 4"

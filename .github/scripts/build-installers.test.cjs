@@ -1,0 +1,91 @@
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const {
+  REQUIRED_TARGETS,
+  buildInstallers,
+  computeSha256,
+  verifyArchiveChecksums,
+} = require('./build-installers.cjs');
+
+function makeTempFixtures() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swarmtop-installers-'));
+  const assetsDir = path.join(root, 'assets');
+  const outDir = path.join(root, 'out');
+  const repoRoot = path.join(root, 'repo');
+  fs.mkdirSync(assetsDir, { recursive: true });
+  fs.mkdirSync(repoRoot, { recursive: true });
+  for (const f of ['README.md', 'LICENSE-MIT', 'LICENSE-APACHE']) {
+    fs.writeFileSync(path.join(repoRoot, f), `stub ${f}\n`);
+  }
+  for (const spec of REQUIRED_TARGETS) {
+    const filename = `swarmtop-${spec.target}.${spec.ext}`;
+    const p = path.join(assetsDir, filename);
+    fs.writeFileSync(p, `fake archive payload for ${spec.target}\n`);
+    const sha = computeSha256(p);
+    fs.writeFileSync(path.join(assetsDir, `${filename}.sha256`), `${sha}  ${filename}\n`);
+  }
+  return { root, assetsDir, outDir, repoRoot };
+}
+
+test('buildInstallers verifies checksums and generates SHA256SUMS, Homebrew formula, and npm tarball', () => {
+  const { root, assetsDir, outDir, repoRoot } = makeTempFixtures();
+  try {
+    const { checksums } = buildInstallers({
+      assetsDir,
+      outDir,
+      repoRoot,
+      version: '0.1.0',
+      repository: 'jafreck/swarmtop',
+    });
+
+    assert.equal(checksums.length, 3);
+
+    const sums = fs.readFileSync(path.join(outDir, 'SHA256SUMS.txt'), 'utf8');
+    for (const c of checksums) {
+      assert(sums.includes(`${c.sha256}  ${c.filename}`));
+    }
+
+    const formula = fs.readFileSync(path.join(outDir, 'swarmtop.rb'), 'utf8');
+    assert(formula.includes('class Swarmtop < Formula'));
+    assert(formula.includes('version "0.1.0"'));
+    assert(formula.includes('swarmtop-x86_64-unknown-linux-gnu.tar.xz'));
+    assert(formula.includes('swarmtop-aarch64-unknown-linux-gnu.tar.xz'));
+    assert(!formula.includes('apple-darwin'), 'Homebrew formula must not advertise missing macOS archives');
+
+    const npmTarball = path.join(outDir, 'swarmtop-npm-package.tar.gz');
+    assert(fs.existsSync(npmTarball));
+    const listing = execFileSync('tar', ['-tzf', npmTarball], { encoding: 'utf8' });
+    assert(listing.includes('package/package.json'));
+    assert(listing.includes('package/bin/swarmtop.js'));
+    assert(listing.includes('package/README.md'));
+
+    // Syntax-check the generated Node launcher
+    const extractDir = path.join(root, 'npm-check');
+    fs.mkdirSync(extractDir);
+    execFileSync('tar', ['-xzf', npmTarball, '-C', extractDir]);
+    execFileSync(process.execPath, ['--check', path.join(extractDir, 'package/bin/swarmtop.js')]);
+    const pkg = JSON.parse(fs.readFileSync(path.join(extractDir, 'package/package.json'), 'utf8'));
+    assert.equal(pkg.name, 'swarmtop');
+    assert.equal(pkg.version, '0.1.0');
+    assert.deepEqual(pkg.os, ['linux', 'win32']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('verifyArchiveChecksums rejects tampered archives and missing files', () => {
+  const { root, assetsDir } = makeTempFixtures();
+  try {
+    fs.writeFileSync(
+      path.join(assetsDir, 'swarmtop-x86_64-unknown-linux-gnu.tar.xz'),
+      'tampered bytes',
+    );
+    assert.throws(() => verifyArchiveChecksums(assetsDir), /Checksum mismatch/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
