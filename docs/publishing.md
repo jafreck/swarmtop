@@ -143,6 +143,34 @@ dist plan
 Version 0.33.1 is pinned because 0.34.0 generates invalid reusable-workflow paths.
 Do not edit the generated workflow by hand.
 
+### Updating Actions dependencies
+
+Workflow files use readable release tags. Their exact commits, source repository
+identities, and transitive action dependencies are recorded in the generated
+`.github/workflows/actions.lock`. CI verifies the lockfile against upstream.
+
+After changing any workflow dependency, regenerate both the release workflow
+(if its configuration changed) and the Actions lockfile:
+
+```sh
+gh extension install github/gh-actions-lock
+dist generate
+gh actions-lock
+dist generate --check
+gh actions-lock --verify
+```
+
+Commit workflow and lockfile changes together. Review changed commits and source
+repository identities; never edit the lockfile by hand. Use
+`gh actions-lock --verify-local` for an offline coverage check. To intentionally
+advance a moving ref such as `dtolnay/rust-toolchain@stable`, review upstream and
+run `gh actions-lock --relock`.
+
+The verifier reports warnings for cargo-dist's runtime-selected container and
+PyPA's generated local Docker action. The lockfile cannot inspect those dynamic
+inputs or pin container images; it does lock the PyPA action and its declared
+remote action dependency.
+
 For local packaging checks:
 
 ```sh

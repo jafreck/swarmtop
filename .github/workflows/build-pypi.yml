@@ -29,14 +29,14 @@ jobs:
           - os: windows-2022
             target: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@v1.51.0
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist
@@ -45,7 +45,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
       - name: Build source distribution
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@v1.51.0
         with:
           command: sdist
           args: --out dist
@@ -55,7 +55,7 @@ jobs:
           swarmtop --version
           swarmtop --demo --once
           swarmtop --demo --json | python -c "import json,sys; s=json.load(sys.stdin); assert s['schema_version'] == 1 and len(s['sessions']) == 4"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: pypi-${{ matrix.target }}
           path: dist/*
