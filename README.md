@@ -6,6 +6,8 @@ A terminal dashboard for **Claude Code**, **Codex**, **OpenCode**, and **GitHub 
 Monitor active sessions, subagents, token usage, estimated costs, memory, and pending
 approvals in one place.
 
+![swarmtop demo showing multi-agent monitoring, subagent trees, detail tabs, filtering, and live theme preview](docs/demo.gif)
+
 Swarmtop runs offline and forbids unsafe code in its Rust source.
 Copilot subagent tokens, tool calls, elapsed time, and estimated spend update while
 they run; their usage is already included in the parent session total. A dash in a
@@ -15,51 +17,23 @@ subagent cost field means pricing is unavailable, not zero spend.
 
 Registry packages and installers become available with the first published release.
 
-### Homebrew (Linux)
-
 ```sh
-brew install jafreck/tap/swarmtop
-```
-
-For macOS, use Cargo or a release download when available.
-
-### Cargo
-
-Requires a Rust toolchain compatible with the locked dependencies.
-
-```sh
+# Cargo (macOS, Linux, Windows)
 cargo install swarmtop --locked
-```
 
-### Python
+# Homebrew (Linux)
+brew install jafreck/tap/swarmtop
 
-Install the native executable with [pipx](https://pipx.pypa.io/):
-
-```sh
+# Python / pipx (macOS, Linux, Windows)
 pipx install swarmtop
-```
 
-Or use `pip install swarmtop` inside a virtual environment. Required release wheels
-cover Linux (x86-64/ARM64) and Windows (x86-64). macOS wheels are best effort; when
-absent, installation builds from source and requires Rust and Xcode Command Line Tools.
-
-### npm
-
-```sh
+# npm (Linux, Windows)
 npm install -g swarmtop
 ```
 
-The npm installer currently supports Linux and Windows. Use Cargo on macOS.
-
-### Release downloads
-
-Download a prebuilt archive and its checksum from
-[GitHub Releases](https://github.com/jafreck/swarmtop/releases), verify the checksum,
-and place the executable on your `PATH`.
-macOS archives are added separately when a native build is available; their
-availability does not block Linux or Windows releases.
-
-### From source
+Prebuilt archives and checksums are available on
+[GitHub Releases](https://github.com/jafreck/swarmtop/releases) (Linux and Windows;
+macOS binaries and wheels are best effort). To build from source:
 
 ```sh
 git clone https://github.com/jafreck/swarmtop.git

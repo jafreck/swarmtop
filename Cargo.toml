@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/jafreck/swarmtop"
 homepage = "https://github.com/jafreck/swarmtop#readme"
 readme = "README.md"
+exclude = ["docs/demo.*"]
 keywords = ["tui", "monitor", "ai", "agents", "cli"]
 categories = ["command-line-utilities"]
 
