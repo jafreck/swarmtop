@@ -12,6 +12,56 @@ fn swarmtop_bin() -> Command {
 }
 
 #[test]
+fn watch_exits_cleanly_when_its_reader_closes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let mut child = swarmtop_bin()
+        .args([
+            "--demo",
+            "--json",
+            "--watch",
+            "--interval-ms",
+            "500",
+            "--config",
+        ])
+        .arg(tmp.path().join("config.toml"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first_record = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first_record)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&first_record).unwrap()["schema_version"],
+        1
+    );
+}
+
+#[test]
+fn explicit_log_file_open_error_is_reported() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("missing").join("diagnostics.log");
+    let output = swarmtop_bin()
+        .args(["--demo", "--once", "--log-file"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()));
+}
+
+#[test]
 fn cli_demo_once_and_json_schema_v1() {
     let once_out = swarmtop_bin()
         .args(["--demo", "--once"])

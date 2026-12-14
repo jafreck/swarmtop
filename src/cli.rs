@@ -18,7 +18,7 @@ pub struct Cli {
     #[arg(long)]
     pub json: bool,
 
-    /// Stream newline-delimited JSON snapshots continuously (requires --json).
+    /// Stream newline-delimited JSON snapshots until interrupted or the reader closes (requires --json).
     #[arg(long, requires = "json")]
     pub watch: bool,
 
