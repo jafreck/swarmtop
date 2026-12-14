@@ -31,13 +31,14 @@ fn tailer_append_partial_line_and_stat_short_circuit() {
         vec!["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"]
     );
 
-    // Unchanged file must short-circuit with 0 opens
+    // Windows verifies file identity through a handle; no platform rereads unchanged contents.
     cache.metrics.reset();
     let r3 = cache
         .tail_file(&file, |st, line| st.push(line.to_string()))
         .unwrap();
     assert_eq!(r3, TailOutcome::Unchanged);
-    assert_eq!(cache.metrics.opens(), 0);
+    assert_eq!(cache.metrics.opens(), u64::from(cfg!(windows)));
+    assert_eq!(cache.metrics.bytes_read(), 0);
 }
 
 #[test]
@@ -71,6 +72,60 @@ fn tailer_handles_truncation_and_rotation() {
         cache.get(&file).unwrap().state,
         vec!["rotated-line-with-more-bytes"]
     );
+}
+
+#[test]
+fn tailer_rotation_with_identical_metadata_restarts_from_beginning() {
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("events.jsonl");
+    let replacement = tmp.path().join("replacement.jsonl");
+    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let times = fs::FileTimes::new().set_modified(timestamp);
+    #[cfg(windows)]
+    let times = times.set_created(timestamp);
+    fs::write(&file, "old-one\n").unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    let original = fs::metadata(&file).unwrap();
+
+    let mut cache: TailerCache<Vec<String>> = TailerCache::new();
+    cache
+        .tail_file(&file, |state, line| state.push(line.to_string()))
+        .unwrap();
+    fs::write(&replacement, "new-two\n").unwrap();
+    fs::rename(&replacement, &file).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    let rotated = fs::metadata(&file).unwrap();
+    assert_eq!(original.len(), rotated.len());
+    assert_eq!(original.modified().unwrap(), rotated.modified().unwrap());
+    #[cfg(windows)]
+    assert_eq!(original.created().unwrap(), rotated.created().unwrap());
+
+    let result = cache
+        .tail_file(&file, |state, line| state.push(line.to_string()))
+        .unwrap();
+    assert!(matches!(result, TailOutcome::Updated { lines_read: 1, .. }));
+    assert_eq!(cache.get(&file).unwrap().state, vec!["new-two"]);
+
+    let mut writer = OpenOptions::new().append(true).open(&file).unwrap();
+    writer.write_all(b"appended\n").unwrap();
+    drop(writer);
+    cache
+        .tail_file(&file, |state, line| state.push(line.to_string()))
+        .unwrap();
+    assert_eq!(cache.get(&file).unwrap().state, vec!["new-two", "appended"]);
 }
 
 #[test]

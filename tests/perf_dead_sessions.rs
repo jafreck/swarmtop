@@ -100,7 +100,7 @@ fn dead_sessions_incur_zero_transcript_opens_and_reads_188() {
         "Zero bytes from the 10MB of dead transcripts should be read"
     );
 
-    // Ticks 2..=5: fast stat short-circuit -> 0 opens, 0 bytes read, < 50ms total!
+    // Ticks 2..=5: no transcript reads; Windows opens only the live files to check identity.
     main_metrics.reset();
     let start = Instant::now();
     for _ in 0..4 {
@@ -110,7 +110,10 @@ fn dead_sessions_incur_zero_transcript_opens_and_reads_188() {
     let elapsed = start.elapsed();
 
     let (main_metrics_after, _) = provider.tailer_metrics();
-    assert_eq!(main_metrics_after.opens(), 0);
+    assert_eq!(
+        main_metrics_after.opens(),
+        if cfg!(windows) { 8 } else { 0 }
+    );
     assert_eq!(main_metrics_after.bytes_read(), 0);
     assert!(
         elapsed.as_millis() < 200,

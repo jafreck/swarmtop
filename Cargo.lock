@@ -1442,6 +1442,7 @@ dependencies = [
  "ratatui",
  "rusqlite",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sysinfo",
