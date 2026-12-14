@@ -19,6 +19,7 @@ pub mod ui;
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
+use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +42,7 @@ use crate::ui::{TuiRunOptions, run_tui};
 
 pub async fn run(cli: Cli) -> Result<(), AgentTopError> {
     let is_tui_mode = !cli.once && !cli.json && !cli.doctor && !cli.setup;
-    init_tracing(&cli, is_tui_mode);
+    init_tracing(&cli, is_tui_mode)?;
 
     // Validate --theme immediately so invalid themes exit with clear error
     if let Some(t) = cli.theme.as_deref() {
@@ -141,7 +142,9 @@ async fn run_json_mode(
                 _ = tokio::signal::ctrl_c() => break,
                 _ = ticker.tick() => {
                     let snap = build_demo_snapshot(interval_ms);
-                    println!("{}", serde_json::to_string(&snap)?);
+                    if !write_watch_snapshot(&snap)? {
+                        break;
+                    }
                 }
             }
         }
@@ -171,7 +174,9 @@ async fn run_json_mode(
 
     loop {
         let snap = snap_rx.borrow().clone();
-        println!("{}", serde_json::to_string(snap.as_ref())?);
+        if !write_watch_snapshot(&snap)? {
+            break;
+        }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = ticker.tick() => {}
@@ -179,6 +184,16 @@ async fn run_json_mode(
     }
     let _ = handle.stop_tx.send(true);
     Ok(())
+}
+
+/// A closed downstream reader is a normal end to an NDJSON stream.
+fn write_watch_snapshot(snap: &Snapshot) -> Result<bool, AgentTopError> {
+    let record = serde_json::to_string(snap)?;
+    match writeln!(io::stdout().lock(), "{record}") {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Format a crisp human-readable table for `swarmtop --once`.
@@ -254,17 +269,26 @@ pub fn format_once_table(snap: &Snapshot) -> String {
 /// Initialize tracing cleanly (Section 11 Amendment #8):
 /// - In TUI mode: NEVER write to stdout or stderr; only write when `--log-file` is explicitly given.
 /// - In CLI/--json mode: write to stderr ONLY when `RUST_LOG` is set (or to `--log-file` if given).
-fn init_tracing(cli: &Cli, is_tui_mode: bool) {
-    if let Some(log_path) = &cli.log_file
-        && let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path)
-    {
+fn init_tracing(cli: &Cli, is_tui_mode: bool) -> Result<(), AgentTopError> {
+    if let Some(log_path) = &cli.log_file {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("opening log file {}: {err}", log_path.display()),
+                )
+            })?;
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let _ = tracing_subscriber::fmt()
+        tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
             .with_writer(file)
-            .try_init();
-        return;
+            .try_init()
+            .map_err(|err| AgentTopError::Config(format!("initializing file logging: {err}")))?;
+        return Ok(());
     }
 
     if !is_tui_mode
@@ -276,4 +300,5 @@ fn init_tracing(cli: &Cli, is_tui_mode: bool) {
             .with_writer(std::io::stderr)
             .try_init();
     }
+    Ok(())
 }
