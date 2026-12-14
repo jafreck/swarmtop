@@ -7,6 +7,9 @@ Monitor active sessions, subagents, token usage, estimated costs, memory, and pe
 approvals in one place.
 
 Swarmtop runs offline and forbids unsafe code in its Rust source.
+Copilot subagent tokens, tool calls, elapsed time, and estimated spend update while
+they run; their usage is already included in the parent session total. A dash in a
+subagent cost field means pricing is unavailable, not zero spend.
 
 ## Installation
 

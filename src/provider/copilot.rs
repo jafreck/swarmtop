@@ -45,7 +45,8 @@ struct CopilotEventState {
     open_tools: HashMap<String, ToolPeekEntry>,
     pending_approval: Option<ToolPeekEntry>,
     tool_peek: Vec<ToolPeekEntry>,
-    subagents: HashMap<String, SubagentInfo>,
+    subagents: HashMap<String, CopilotSubagentState>,
+    seen_usage_ids: HashSet<String>,
     chat_tail: Vec<ChatEntry>,
     file_accesses: Vec<FileAccess>,
     token_history: Vec<u64>,
@@ -80,6 +81,21 @@ struct CopilotDbUsage {
     cost: CostBreakdown,
     latest_context_tokens: u64,
     latest_model: Option<String>,
+    subagents: HashMap<String, CopilotDbAgentUsage>,
+}
+
+#[derive(Debug, Default)]
+struct CopilotDbAgentUsage {
+    usage: TokenUsage,
+    cost: CostBreakdown,
+}
+
+#[derive(Debug)]
+struct CopilotSubagentState {
+    info: SubagentInfo,
+    started_at_ms: u64,
+    usage: TokenUsage,
+    tool_call_ids: HashSet<String>,
 }
 
 pub struct CopilotProvider {
@@ -338,7 +354,24 @@ impl Provider for CopilotProvider {
 
             let subagents: Vec<SubagentInfo> = ev
                 .map(|s| {
-                    let mut v: Vec<SubagentInfo> = s.subagents.values().cloned().collect();
+                    let mut v: Vec<SubagentInfo> = s
+                        .subagents
+                        .iter()
+                        .map(|(id, sub)| {
+                            let mut info = sub.info.clone();
+                            if let Some(usage) = usage_db.and_then(|db| {
+                                db.subagents.get(id).or_else(|| db.subagents.get(&info.id))
+                            }) {
+                                info.tokens = usage.usage.total();
+                                info.cost = Some(usage.cost.clone());
+                            }
+                            if info.status != SessionStatus::Done && sub.started_at_ms > 0 {
+                                info.duration_ms =
+                                    Some(ctx.now_ms.saturating_sub(sub.started_at_ms));
+                            }
+                            info
+                        })
+                        .collect();
                     v.sort_by(|a, b| a.id.cmp(&b.id));
                     v
                 })
@@ -675,8 +708,14 @@ fn query_db_usage(conn: &Connection, session_ids: &[String]) -> HashMap<String, 
             cache_write_tokens: cache_write,
             reasoning_tokens: reasoning,
         };
+        let cost = price_call(&call);
         entry.usage.add_call(&call);
-        entry.cost.add_assign(&price_call(&call));
+        entry.cost.add_assign(&cost);
+        if let Some(agent_id) = agent_id.filter(|id| !id.is_empty()) {
+            let subagent = entry.subagents.entry(agent_id).or_default();
+            subagent.usage.add_call(&call);
+            subagent.cost.add_assign(&cost);
+        }
     }
 
     map
@@ -710,6 +749,63 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
         return;
     };
     let data = val.get("data").unwrap_or(&val);
+
+    let agent_id = val
+        .get("agentId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    if let Some(agent_id) = agent_id
+        && !matches!(ev_type, "subagent.started" | "subagent.completed")
+    {
+        let usage_call = if ev_type == "session.usage_record" {
+            copilot_usage_call(state, &val, data, agent_id)
+        } else {
+            None
+        };
+        if let Some(subagent) = state.subagents.get_mut(agent_id) {
+            match ev_type {
+                "tool.execution_start" => {
+                    if let Some(id) = data.get("toolCallId").and_then(Value::as_str)
+                        && subagent.tool_call_ids.insert(id.to_string())
+                    {
+                        subagent.info.tool_calls = subagent.info.tool_calls.saturating_add(1);
+                    }
+                }
+                "assistant.message" | "session.model_change" => {
+                    if let Some(model) = data
+                        .get("model")
+                        .or_else(|| data.get("newModel"))
+                        .or_else(|| data.get("selectedModel"))
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.is_empty())
+                    {
+                        subagent.info.model = Some(model.to_string());
+                    }
+                }
+                _ => {}
+            }
+            if let Some(call) = &usage_call {
+                subagent.usage.add_call(call);
+                subagent.info.tokens = subagent.usage.total();
+                subagent
+                    .info
+                    .cost
+                    .get_or_insert_with(CostBreakdown::default)
+                    .add_assign(&price_call(call));
+            }
+        }
+        if let Some(call) = usage_call {
+            state.fallback_usage.add_call(&call);
+            state.fallback_usage.subagent_tokens_included = true;
+            state.fallback_cost.add_assign(&price_call(&call));
+            push_bounded(
+                &mut state.token_history,
+                state.fallback_usage.total(),
+                MAX_HISTORY,
+            );
+        }
+        return;
+    }
 
     match ev_type {
         "session.start" | "session.resume" => {
@@ -943,10 +1039,9 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
             }
         }
         "subagent.started" => {
-            let aid = data
-                .get("agentId")
-                .or_else(|| data.get("toolCallId"))
-                .and_then(Value::as_str)
+            let aid = agent_id
+                .or_else(|| data.get("agentId").and_then(Value::as_str))
+                .or_else(|| data.get("toolCallId").and_then(Value::as_str))
                 .unwrap_or("subagent")
                 .to_string();
             let name = data
@@ -959,111 +1054,82 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
                 .get("model")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            state.subagents.insert(
-                aid.clone(),
-                SubagentInfo {
-                    id: aid,
-                    name,
-                    model,
-                    status: SessionStatus::Executing,
-                    tokens: 0,
-                    tool_calls: 0,
-                    duration_ms: None,
-                },
-            );
-        }
-        "subagent.completed" => {
-            let aid = data
-                .get("agentId")
-                .or_else(|| data.get("toolCallId"))
-                .and_then(Value::as_str)
-                .unwrap_or("subagent")
-                .to_string();
-            let entry = state
+            state
                 .subagents
                 .entry(aid.clone())
-                .or_insert_with(|| SubagentInfo {
-                    id: aid.clone(),
-                    name: data
-                        .get("agentDisplayName")
-                        .or_else(|| data.get("agentName"))
-                        .and_then(Value::as_str)
-                        .map(sanitize_terminal_text)
-                        .unwrap_or(aid),
-                    model: data
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    status: SessionStatus::Done,
-                    tokens: 0,
-                    tool_calls: 0,
-                    duration_ms: None,
+                .or_insert_with(|| CopilotSubagentState {
+                    info: SubagentInfo {
+                        id: aid,
+                        name,
+                        model,
+                        status: SessionStatus::Executing,
+                        tokens: 0,
+                        cost: None,
+                        tool_calls: 0,
+                        duration_ms: None,
+                    },
+                    started_at_ms: ts,
+                    usage: TokenUsage::default(),
+                    tool_call_ids: HashSet::new(),
                 });
+        }
+        "subagent.completed" => {
+            let aid = agent_id
+                .or_else(|| data.get("agentId").and_then(Value::as_str))
+                .or_else(|| data.get("toolCallId").and_then(Value::as_str))
+                .unwrap_or("subagent")
+                .to_string();
+            let subagent =
+                state
+                    .subagents
+                    .entry(aid.clone())
+                    .or_insert_with(|| CopilotSubagentState {
+                        info: SubagentInfo {
+                            id: aid.clone(),
+                            name: data
+                                .get("agentDisplayName")
+                                .or_else(|| data.get("agentName"))
+                                .and_then(Value::as_str)
+                                .map(sanitize_terminal_text)
+                                .unwrap_or(aid),
+                            model: data
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            status: SessionStatus::Done,
+                            tokens: 0,
+                            cost: None,
+                            tool_calls: 0,
+                            duration_ms: None,
+                        },
+                        started_at_ms: 0,
+                        usage: TokenUsage::default(),
+                        tool_call_ids: HashSet::new(),
+                    });
+            let entry = &mut subagent.info;
             entry.status = SessionStatus::Done;
             if let Some(t) = data.get("totalTokens").and_then(Value::as_u64) {
                 entry.tokens = t;
             }
             if let Some(tc) = data.get("totalToolCalls").and_then(Value::as_u64) {
-                entry.tool_calls = tc as u32;
+                entry.tool_calls = tc.min(u32::MAX as u64) as u32;
             }
-            if let Some(d) = data.get("durationMs").and_then(Value::as_u64) {
-                entry.duration_ms = Some(d);
-            }
+            entry.duration_ms = data.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                (subagent.started_at_ms > 0).then(|| ts.saturating_sub(subagent.started_at_ms))
+            });
         }
         "session.usage_record" => {
-            if let Some(details) = data
-                .get("usage")
-                .and_then(|u| u.get("copilotUsage"))
-                .and_then(|cu| cu.get("tokenDetails"))
-                .or_else(|| data.get("usage"))
-            {
-                let raw_in = details
-                    .get("inputTokens")
-                    .or_else(|| details.get("input_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let out = details
-                    .get("outputTokens")
-                    .or_else(|| details.get("output_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_read = details
-                    .get("cacheReadTokens")
-                    .or_else(|| details.get("cache_read_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_write = details
-                    .get("cacheWriteTokens")
-                    .or_else(|| details.get("cache_write_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let reasoning = details
-                    .get("reasoningTokens")
-                    .or_else(|| details.get("reasoning_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-
-                let call = CallUsage {
-                    model: state.model.clone(),
-                    model_provider: String::new(),
-                    uncached_input_tokens: raw_in
-                        .saturating_sub(cache_read.saturating_add(cache_write)),
-                    output_tokens: out.max(reasoning),
-                    cache_read_tokens: cache_read,
-                    cache_write_tokens: cache_write,
-                    reasoning_tokens: reasoning,
-                };
-                if !call.is_empty() {
-                    state.fallback_usage.add_call(&call);
-                    state.fallback_cost.add_assign(&price_call(&call));
-                    state.fallback_context_used = raw_in;
-                    push_bounded(
-                        &mut state.token_history,
-                        state.fallback_usage.total(),
-                        MAX_HISTORY,
-                    );
-                    push_bounded(&mut state.context_history, raw_in, MAX_HISTORY);
-                }
+            if let Some(call) = copilot_usage_call(state, &val, data, "") {
+                let context_used = call.total_input_tokens();
+                state.fallback_usage.add_call(&call);
+                state.fallback_cost.add_assign(&price_call(&call));
+                state.fallback_context_used = context_used;
+                push_bounded(
+                    &mut state.token_history,
+                    state.fallback_usage.total(),
+                    MAX_HISTORY,
+                );
+                push_bounded(&mut state.context_history, context_used, MAX_HISTORY);
             }
         }
         "assistant.turn_end" => {
@@ -1076,6 +1142,63 @@ fn fold_copilot_event(state: &mut CopilotEventState, line: &str) {
         }
         _ => {}
     }
+}
+
+fn copilot_usage_call(
+    state: &mut CopilotEventState,
+    event: &Value,
+    data: &Value,
+    agent_id: &str,
+) -> Option<CallUsage> {
+    let usage = data.get("usage")?;
+    let details = usage
+        .get("copilotUsage")
+        .and_then(|usage| usage.get("tokenDetails"))
+        .filter(|details| details.is_object())
+        .unwrap_or(usage);
+    let tokens = |camel: &str, snake: &str| {
+        details
+            .get(camel)
+            .or_else(|| details.get(snake))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let cache_read = tokens("cacheReadTokens", "cache_read_tokens");
+    let cache_write = tokens("cacheWriteTokens", "cache_write_tokens");
+    let reasoning = tokens("reasoningTokens", "reasoning_tokens");
+    let call = CallUsage {
+        model: usage
+            .get("model")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                state
+                    .subagents
+                    .get(agent_id)
+                    .and_then(|sub| sub.info.model.as_deref())
+            })
+            .unwrap_or(&state.model)
+            .to_string(),
+        model_provider: String::new(),
+        uncached_input_tokens: tokens("inputTokens", "input_tokens")
+            .saturating_sub(cache_read.saturating_add(cache_write)),
+        output_tokens: tokens("outputTokens", "output_tokens").max(reasoning),
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+    };
+    if call.is_empty() {
+        return None;
+    }
+    if let Some(id) = usage
+        .get("accounting")
+        .and_then(|a| a.get("usageId"))
+        .or_else(|| event.get("id"))
+        .and_then(Value::as_str)
+        && !state.seen_usage_ids.insert(format!("{agent_id}:{id}"))
+    {
+        return None;
+    }
+    Some(call)
 }
 
 fn format_copilot_tool_preview(name: &str, args: Option<&Value>) -> String {

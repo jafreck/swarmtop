@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
+use serde_json::json;
 use swarmtop::model::{LaunchSurface, SessionStatus};
 use swarmtop::provider::claude::{ClaudeProvider, classify_claude_launch_surface};
 use swarmtop::provider::codex::CodexProvider;
@@ -467,6 +468,187 @@ fn opencode_v2_subagents_v1_fallback_and_schema_drift_184() {
     });
     assert!(out_broken.sessions.is_empty());
     assert!(!out_broken.parse_errors.is_empty());
+}
+
+#[test]
+fn copilot_live_subagents_use_scoped_events_and_authoritative_per_agent_usage() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join(".copilot");
+    let sid = "live-child-test";
+    let sdir = root.join("session-state").join(sid);
+    fs::create_dir_all(&sdir).unwrap();
+    fs::write(sdir.join("inuse.9001.lock"), "9001\n").unwrap();
+    let event = |kind, agent, second, data| {
+        let mut event = json!({
+            "type": kind, "timestamp": format!("2026-12-13T00:00:{second:02}Z"), "data": data
+        });
+        if let Some(agent) = agent {
+            event["agentId"] = json!(agent);
+        }
+        event.to_string()
+    };
+    let usage = json!({
+        "usage": {
+            "model": "claude-haiku-4-5",
+            "accounting": { "usageId": "child-call-1" },
+            "inputTokens": 10000, "outputTokens": 500, "cacheReadTokens": 8000,
+            "copilotUsage": { "tokenDetails": [
+                { "tokenType": "input", "tokenCount": 2000 },
+                { "tokenType": "cache_read", "tokenCount": 8000 }
+            ] }
+        }
+    });
+    let events = [
+        event(
+            "session.start",
+            None,
+            1,
+            json!({
+                "sessionId": sid, "selectedModel": "claude-sonnet-4-5", "context": { "cwd": "/repo/test" }
+            }),
+        ),
+        event(
+            "session.usage_record",
+            None,
+            2,
+            json!({
+                "usage": { "inputTokens": 50000, "outputTokens": 1000, "cacheReadTokens": 40000 }
+            }),
+        ),
+        event(
+            "subagent.started",
+            Some("runtime-child-id"),
+            3,
+            json!({
+                "toolCallId": "task-tool-id", "agentDisplayName": "Live worker", "model": "claude-haiku-4-5"
+            }),
+        ),
+        event(
+            "assistant.message",
+            Some("runtime-child-id"),
+            4,
+            json!({ "model": "claude-haiku-4-5" }),
+        ),
+        event(
+            "tool.execution_start",
+            Some("runtime-child-id"),
+            5,
+            json!({
+                "toolCallId": "child-edit", "toolName": "edit", "arguments": { "path": "child.rs" }
+            }),
+        ),
+        event(
+            "tool.execution_start",
+            Some("runtime-child-id"),
+            5,
+            json!({
+                "toolCallId": "child-edit", "toolName": "edit", "arguments": { "path": "child.rs" }
+            }),
+        ),
+        event(
+            "session.usage_record",
+            Some("runtime-child-id"),
+            6,
+            usage.clone(),
+        ),
+        event("session.usage_record", Some("runtime-child-id"), 6, usage),
+    ];
+    let events_path = sdir.join("events.jsonl");
+    fs::write(&events_path, events.join("\n") + "\n").unwrap();
+    let procs = ProcessTable::from_processes(vec![make_proc(
+        9001,
+        1,
+        "copilot",
+        "/bin/copilot",
+        "copilot",
+        "/repo/test",
+    )]);
+    let now = swarmtop::sys::sanitize::parse_timestamp_ms("2026-12-13T00:00:10Z").unwrap();
+    let ctx = ProviderContext {
+        procs: &procs,
+        now_ms: now,
+        hide_mcp_in_sessions: true,
+    };
+    let mut provider = CopilotProvider::with_root(root.clone());
+    let out = provider.collect(&ctx);
+    assert!(out.parse_errors.is_empty(), "{:?}", out.parse_errors);
+    let session = &out.sessions[0];
+    let child = &session.subagents[0];
+    assert_eq!(child.id, "runtime-child-id");
+    assert_eq!(child.status, SessionStatus::Executing);
+    assert_eq!(child.tokens, 10500);
+    assert_eq!(child.tool_calls, 1);
+    assert_eq!(child.duration_ms, Some(7000));
+    assert!(child.cost.as_ref().unwrap().total_usd > 0.0);
+    assert_eq!(
+        session.model, "claude-sonnet-4-5",
+        "Child model must not replace the parent model"
+    );
+    assert_eq!(session.context_used_tokens, 50000);
+    assert_eq!(
+        session.usage.total(),
+        61500,
+        "Child usage must be included exactly once"
+    );
+    assert!(session.usage.subagent_tokens_included);
+    assert!(
+        session.tool_peek.is_empty(),
+        "Child tools must not appear as parent-owned tools"
+    );
+    let repeat = provider.collect(&ctx);
+    assert_eq!(repeat.sessions[0].subagents[0].tokens, child.tokens);
+    assert_eq!(repeat.sessions[0].subagents[0].tool_calls, child.tool_calls);
+    assert_eq!(
+        repeat.sessions[0].subagents[0]
+            .cost
+            .as_ref()
+            .unwrap()
+            .total_usd,
+        child.cost.as_ref().unwrap().total_usd
+    );
+
+    let conn = Connection::open(root.join("session-store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (id TEXT, cwd TEXT, branch TEXT, summary TEXT, created_at TEXT, updated_at TEXT);
+         INSERT INTO sessions VALUES ('live-child-test', '/repo/test', '', '', '', '');
+         CREATE TABLE assistant_usage_events (
+             id INTEGER PRIMARY KEY, session_id TEXT, model TEXT, agent_id TEXT,
+             input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+             cache_write_tokens INTEGER, reasoning_tokens INTEGER
+         );
+         INSERT INTO assistant_usage_events VALUES
+             (1, 'live-child-test', 'claude-sonnet-4-5', NULL, 40000, 1000, 30000, 0, 0),
+             (2, 'live-child-test', 'claude-haiku-4-5', 'runtime-child-id', 20000, 800, 15000, 0, 0);"
+    ).unwrap();
+    let authoritative = provider.collect(&ctx);
+    let session = &authoritative.sessions[0];
+    assert_eq!(session.usage.total(), 61800);
+    assert_eq!(session.context_used_tokens, 40000);
+    assert_eq!(
+        session.subagents[0].tokens, 20800,
+        "Per-agent DB usage overrides JSONL, not adds to it"
+    );
+    assert_eq!(session.subagents[0].tool_calls, 1);
+    assert!(
+        session.subagents[0].cost.as_ref().unwrap().total_usd
+            > child.cost.as_ref().unwrap().total_usd
+    );
+
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(events_path)
+        .unwrap();
+    writeln!(file, "{}", event("subagent.completed", Some("runtime-child-id"), 9, json!({
+        "toolCallId": "task-tool-id", "totalTokens": 99999, "totalToolCalls": 4, "durationMs": 6000
+    }))).unwrap();
+    let completed = provider.collect(&ctx);
+    assert_eq!(completed.sessions[0].subagents.len(), 1);
+    let child = &completed.sessions[0].subagents[0];
+    assert_eq!(child.status, SessionStatus::Done);
+    assert_eq!(child.duration_ms, Some(6000));
+    assert_eq!(child.tool_calls, 4);
+    assert_eq!(child.tokens, 20800);
 }
 
 #[test]

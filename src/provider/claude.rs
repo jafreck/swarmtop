@@ -391,6 +391,7 @@ impl Provider for ClaudeProvider {
                                 SessionStatus::Done
                             },
                             tokens: st.usage.total(),
+                            cost: None,
                             tool_calls: st.tool_calls,
                             duration_ms,
                         });
@@ -431,6 +432,7 @@ impl Provider for ClaudeProvider {
                                 model: retained.model.clone(),
                                 status: SessionStatus::Done,
                                 tokens: retained.usage.total(),
+                                cost: None,
                                 tool_calls: retained.tool_calls,
                                 duration_ms: if retained.last_activity_ms >= retained.started_at_ms
                                     && retained.started_at_ms > 0

@@ -171,7 +171,8 @@ fn render_sessions_table(
                 .style(Style::default().fg(theme.muted)),
                 Cell::from(""),
                 Cell::from(format_tokens(sub.tokens)).style(Style::default().fg(theme.muted)),
-                Cell::from(""),
+                Cell::from(subagent_cost_label(sub.cost.as_ref()))
+                    .style(Style::default().fg(theme.warn)),
                 Cell::from(""),
                 Cell::from(
                     sub.duration_ms
@@ -250,6 +251,14 @@ fn render_sessions_table(
     frame.render_stateful_widget(table, inner, &mut state.session_table);
 }
 
+fn subagent_cost_label(cost: Option<&crate::model::CostBreakdown>) -> String {
+    match cost {
+        Some(cost) if cost.pricing_matched => format_usd(cost.total_usd),
+        Some(_) => "~$?".into(),
+        None => "—".into(),
+    }
+}
+
 /// Panel 8: Inline Tool-Call & Pending-Approval Peek / Chat / Timeline / File Audit pane.
 fn render_detail_peek_pane(
     frame: &mut Frame<'_>,
@@ -290,10 +299,11 @@ fn render_detail_peek_pane(
                 s.display_summary()
             )),
             Line::from(format!(
-                " Model: {} · Tokens: {} · Tool calls: {}",
+                " Model: {} · Tokens: {} · Tool calls: {} · Cost: {}",
                 sub.model.as_deref().unwrap_or("—"),
                 format_tokens(sub.tokens),
                 sub.tool_calls,
+                subagent_cost_label(sub.cost.as_ref()),
             )),
             Line::from(format!(
                 " Duration: {} · Enter jumps to the parent terminal",

@@ -380,6 +380,7 @@ fn collect_v2(
                     SessionStatus::Done
                 },
                 tokens: r.4,
+                cost: None,
                 tool_calls: 0,
                 duration_ms: if r.6 >= r.5 && r.5 > 0 {
                     Some(r.6 - r.5)
