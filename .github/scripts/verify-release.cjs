@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 
+const MACOS_TARGETS = ['aarch64-apple-darwin', 'x86_64-apple-darwin'];
+
 function isReleaseRun(run, repository) {
   return repository === 'jafreck/swarmtop'
     && run.repository?.full_name === repository
@@ -12,14 +14,14 @@ function isReleaseRun(run, repository) {
 
 async function verifyRelease({ run, manifest, repository, defaultBranch, github }) {
   assert(isReleaseRun(run, repository), 'Not a successful release push from this repository');
-  if (manifest.announcement_is_prerelease === true) return null;
-  assert.equal(manifest.announcement_is_prerelease, false, 'Missing release classification');
-  assert.equal(manifest.releases?.length, 1, 'Expected one release');
-  const { app_name: name, app_version: version } = manifest.releases[0];
-  assert.equal(name, 'swarmtop', 'Unexpected package');
+  if (manifest.is_prerelease === true) return null;
+  assert.equal(manifest.is_prerelease, false, 'Missing release classification');
+  assert.equal(manifest.name, 'swarmtop', 'Unexpected package');
+  const { version } = manifest;
   assert.match(version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/, 'Not a stable version');
   const tag = `v${version}`;
-  assert.equal(manifest.announcement_tag, tag, 'Expected canonical v-prefixed release tag');
+  assert.equal(manifest.tag, tag, 'Expected canonical v-prefixed release tag');
+  assert.equal(manifest.sha, run.head_sha, 'Manifest commit does not match release run');
   assert.equal(run.head_branch, tag, 'Run was not triggered by the release tag');
   const [owner, repo] = repository.split('/');
   const { data: commit } = await github.rest.repos.getCommit({ owner, repo, ref: `refs/tags/${tag}` });
@@ -35,6 +37,12 @@ async function verifyRelease({ run, manifest, repository, defaultBranch, github 
   return { sha: commit.sha, version };
 }
 
+function resolveMacosTargets(selection) {
+  if (selection === 'all') return [...MACOS_TARGETS];
+  assert(MACOS_TARGETS.includes(selection), 'Unsupported Mac target');
+  return [selection];
+}
+
 function verifyMacosBuild({ run, jobs, repository, sha, tag, target }) {
   assert.equal(repository, 'jafreck/swarmtop');
   assert.equal(run.repository?.full_name, repository);
@@ -43,9 +51,18 @@ function verifyMacosBuild({ run, jobs, repository, sha, tag, target }) {
   assert(['push', 'workflow_dispatch'].includes(run.event), 'Not a Mac tag build');
   assert.equal(run.head_branch, tag, 'Mac build is not for the release tag');
   assert.equal(run.head_sha, sha, 'Mac build source differs from the release');
-  assert(['aarch64-apple-darwin', 'x86_64-apple-darwin'].includes(target), 'Unsupported Mac target');
-  const job = jobs.find(job => job.name === `Native macOS (${target})`);
-  assert(job && job.status === 'completed' && job.conclusion === 'success', 'Selected native Mac job did not pass');
+  const targets = resolveMacosTargets(target);
+  for (const t of targets) {
+    const job = jobs.find(j => j.name === `macOS (${t})`);
+    assert(job && job.status === 'completed' && job.conclusion === 'success', `Selected Mac job did not pass: ${t}`);
+  }
+  return targets;
 }
 
-module.exports = { isReleaseRun, verifyRelease, verifyMacosBuild };
+module.exports = {
+  MACOS_TARGETS,
+  isReleaseRun,
+  verifyRelease,
+  resolveMacosTargets,
+  verifyMacosBuild,
+};

@@ -5,17 +5,22 @@
 ### Workflow responsibilities
 
 - `CI` runs required Linux/Windows tests, formatting, Clippy, MSRV, crate packaging,
-  publishing tests, and Actions-lockfile verification directly on PRs and `main`.
-  PRs also build one Linux Python wheel and sdist as a packaging smoke test.
+  release/installer script tests, and Actions-lockfile verification directly on PRs
+  and `main`. PRs also run a cached Linux Python wheel + sdist packaging smoke test.
   Superseded PR CI runs are cancelled.
-- `Release` plans distributions on PRs but builds the full required Linux/Windows
-  archive and wheel matrix only on version-tag pushes. It never waits for a Mac.
-- `macOS (best effort)` is independent: native tests on `main` and manual runs;
-  archive/wheel builds on version tags. Its status must not be a required merge
-  check or release/publishing dependency. Failures remain visible, not converted
-  to success. Local native testing is the temporary validation fallback.
-- `Publish registries` verifies a successful required release build before
-  publishing packages. Optional Mac artifacts use a separate manual invocation.
+- `Release` runs **only on `v*` tag pushes** (never on PRs). It validates the tag
+  against `Cargo.toml`, builds the required Linux (x86-64/ARM64) and Windows (x86-64)
+  archives and Python wheels in a single cached matrix, verifies SHA-256 checksums,
+  generates `SHA256SUMS.txt`, `Formula/swarmtop.rb`, and `swarmtop-npm-package.tar.gz`,
+  publishes (or undrafts) the GitHub Release, and dispatches `Publish registries` for
+  stable releases. It never waits for a Mac.
+- `macOS (best effort)` is independent: native Apple Silicon tests on `main`, and
+  both `aarch64-apple-darwin` and `x86_64-apple-darwin` archive/wheel builds on
+  `macos-15` for `v*` tags and manual runs. Its status is never a required merge
+  check or release/publishing dependency.
+- `Publish registries` independently verifies a successful required release build
+  before publishing packages via OIDC / scoped GitHub App token. Optional Mac
+  artifacts use a separate reviewed manual invocation.
 
 The `Release` workflow builds and tests artifacts and publishes GitHub release
 downloads using the job-scoped `GITHUB_TOKEN`. After it succeeds, the separate
@@ -75,18 +80,17 @@ store it as a repository-wide secret or expose it to build jobs.
 
 ### GitHub protections
 
-Create the `crates-io`, `pypi`, `npm`, and `homebrew` GitHub environments with
-required reviewers. Allow deployment from the protected **default branch**
-(`main`), not just tags: the publisher is dispatched on the default branch even
-though its artifacts come from a tag build. Other dispatch refs are rejected.
+Create the `crates-io`, `pypi`, `npm`, `homebrew`, and `github-release` GitHub
+environments with required reviewers. Allow deployment from the protected **default
+branch** (`main`), not just tags: the publisher is dispatched on the default branch
+even though its artifacts come from a tag build. Other dispatch refs are rejected.
 
-Protect changes to the publishing workflow and helper script and restrict who
-can create or move `v*` tags. The publisher accepts only successful tag-push runs
-of `.github/workflows/release.yml` in this repository. It validates the stable
-`vX.Y.Z` tag, the built commit, default-branch ancestry, and the published
-non-draft GitHub release before any job can request publishing credentials.
-Artifact downloads are pinned to that exact build run; PR, fork, failed-build,
-branch-push, and prerelease events cannot publish.
+Protect `main` and `v*` tags with repository rulesets. The publisher accepts only
+successful tag-push runs of `.github/workflows/release.yml` in this repository. It
+validates the stable `vX.Y.Z` tag, the built commit, default-branch ancestry, and
+the published non-draft GitHub release before any job can request publishing
+credentials. Artifact downloads are pinned to that exact build run; PR, fork,
+failed-build, branch-push, and prerelease events cannot publish.
 
 After migration, revoke and remove any old `CARGO_REGISTRY_TOKEN`,
 `PYPI_API_TOKEN`, `NPM_TOKEN`, and `HOMEBREW_TAP_TOKEN` secrets. There is no
@@ -96,10 +100,11 @@ disallow tokens" after verifying trusted publishing.
 ## Cutting a release
 
 1. Update `package.version` in `Cargo.toml` and run `cargo check` to update
-   `Cargo.lock`. Python and npm versions are derived from the Cargo version.
+   `Cargo.lock`. Python, npm, and Homebrew versions are derived from `Cargo.toml`.
 2. Merge the version change after CI passes.
-3. Ensure registry trust and environments are configured. Create an unpublished
-   draft release for the version, with release notes and the intended commit:
+3. Ensure registry trust and environments are configured. Optionally create an
+   unpublished draft release if you want custom release notes (if no draft exists,
+   `Release` automatically creates the GitHub Release with generated notes):
 
    ```sh
    gh release create v0.1.0 --draft --target <commit-sha> --title "swarmtop v0.1.0" --notes "Release notes"
@@ -113,17 +118,14 @@ disallow tokens" after verifying trusted publishing.
    ```
 
 Use the actual version and canonical `vX.Y.Z` spelling. Do not move an already
-published tag. The release planner rejects tags that do not match the package
-version. Do not publish the draft manually: the successful `Release` workflow
-uploads required artifacts and undrafts it. The draft's target must match the
-tagged source; refresh or remove any locally staged candidate files if the source
-changes before release.
+published tag. The release validation job rejects tags that do not match the package
+version. If you prepared a draft, do not publish it manually: the successful
+`Release` workflow uploads required assets with `--clobber` and undrafts it.
 
-The release workflow runs the normal CI checks alongside builds and gates
-publication on their success. Required archives and installers cover Linux
-(x86-64 and ARM64) and Windows (x86-64). Maturin builds
-portable manylinux wheels, a Windows wheel, and a source distribution, then
-smoke-tests each installed wheel. When it completes, `Publish registries`
+The release workflow validates the crate, builds required archives and Python wheels
+for Linux (x86-64 and ARM64) and Windows (x86-64) with `--profile dist --locked`,
+verifies every SHA-256 checksum, and generates `SHA256SUMS.txt`, `Formula/swarmtop.rb`,
+and `swarmtop-npm-package.tar.gz`. When it completes, `Publish registries`
 independently verifies the run and publishes stable releases to registries and
 the tap; prerelease tags produce GitHub prereleases only. No package is published
 until its environment protection rules are satisfied.
@@ -154,27 +156,28 @@ To retry a native build for an already released tag:
 gh workflow run macos.yml --ref v0.1.0
 ```
 
-After a particular architecture's native job passes, publish only that
-architecture's archive and wheel:
+After the macOS build finishes, publish both architectures (or a single
+architecture if only one succeeded):
 
 ```sh
 gh workflow run publish-registries.yml --ref main \
   -f release-run-id=<successful-required-release-run-id> \
   -f macos-run-id=<macos-build-run-id> \
-  -f macos-target=aarch64-apple-darwin
+  -f macos-target=all
 ```
 
-Use `x86_64-apple-darwin` for Intel Macs. The publisher verifies the Mac job,
-repository, tag, and source SHA against the required release. The other Mac
-architecture may still be queued or fail. This invocation does not republish the
-crate, npm package, or tap; it attaches the archive/checksum and uses PyPI OIDC for
-the new wheel. No Mac job or optional publication can block the required release.
+Pass `aarch64-apple-darwin` or `x86_64-apple-darwin` to publish only one
+architecture. The publisher verifies the Mac job(s), repository, tag, and source
+SHA against the required release. This invocation does not republish the crate,
+npm package, or tap; it attaches the archive(s)/checksum(s) behind the
+`github-release` environment gate and uses PyPI OIDC for the new wheel(s). No Mac
+job or optional publication can block the required release.
 
 When hosted Macs remain unavailable, validate the exact commit locally using
 `cargo test --locked --all-targets` and strict Clippy. To prepare local Mac files:
 
 ```sh
-bash .github/scripts/package-macos.sh aarch64-apple-darwin
+bash .github/scripts/package-release.sh aarch64-apple-darwin target/macos-upload
 maturin build --profile dist --locked --target aarch64-apple-darwin --out target/macos-upload
 ```
 
@@ -200,31 +203,19 @@ remains available if neither hosted nor locally supplied binaries are present.
 
 ## Validating changes
 
-Pull requests run the required test/packaging checks and a distribution plan,
-not the full release matrix. CI also verifies `cargo package` and runs the
-publisher's eligibility tests, including optional Mac-source/job validation:
+Pull requests run only `CI` (never `Release`): required Linux/Windows tests,
+formatting, Clippy, MSRV, `cargo package --locked`, release/installer script tests,
+Actions-lockfile verification, and a cached Linux Python wheel + sdist smoke test:
 
 ```sh
-node --test .github/scripts/verify-release.test.cjs
+node --test .github/scripts/*.test.cjs
 ```
 
 Tests cover rejection of PRs, forks, failed/cancelled runs, branch pushes, moved
-tags, mismatched versions, commits outside the default branch, and prereleases.
-Actual OIDC exchange and tap writes require registry/App setup and are not
-performed by PR validation.
-
-The release workflow is generated from `dist-workspace.toml`. Install the pinned
-cargo-dist version and regenerate it after changing distribution configuration:
-
-```sh
-cargo install cargo-dist --locked --version 0.33.1
-dist generate
-dist generate --check
-dist plan
-```
-
-Version 0.33.1 is pinned because 0.34.0 generates invalid reusable-workflow paths.
-Do not edit the generated workflow by hand.
+tags, mismatched versions, commits outside the default branch, prereleases,
+tampered archive checksums, and generated Homebrew/npm packages. Actual OIDC
+exchange and tap writes require registry/App setup and are not performed by PR
+validation.
 
 ### Updating Actions dependencies
 
@@ -232,14 +223,11 @@ Workflow files use readable release tags. Their exact commits, source repository
 identities, and transitive action dependencies are recorded in the generated
 `.github/workflows/actions.lock`. CI verifies the lockfile against upstream.
 
-After changing any workflow dependency, regenerate both the release workflow
-(if its configuration changed) and the Actions lockfile:
+After changing any workflow dependency, regenerate and verify the Actions lockfile:
 
 ```sh
 gh extension install github/gh-actions-lock
-dist generate
 gh actions-lock
-dist generate --check
 gh actions-lock --verify
 ```
 
@@ -249,10 +237,9 @@ repository identities; never edit the lockfile by hand. Use
 advance a moving ref such as `dtolnay/rust-toolchain@stable`, review upstream and
 run `gh actions-lock --relock`.
 
-The verifier reports warnings for cargo-dist's runtime-selected container and
-PyPA's generated local Docker action. The lockfile cannot inspect those dynamic
-inputs or pin container images; it does lock the PyPA action and its declared
-remote action dependency.
+The verifier reports a warning for PyPA's generated local Docker action. The
+lockfile cannot inspect local generated actions or pin container images; it does
+lock the PyPA action and its declared remote action dependency.
 
 For local packaging checks:
 

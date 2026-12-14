@@ -8,14 +8,14 @@ on:
         required: true
         type: string
       macos-run-id:
-        description: Optional macOS build run; publishes only the selected Mac archive and wheel
+        description: Optional macOS build run; publishes only the selected Mac archive(s) and wheel(s)
         type: string
         default: ""
       macos-target:
-        description: Architecture to add from the optional macOS run
+        description: Architecture(s) to add from the optional macOS run
         type: choice
-        options: [aarch64-apple-darwin, x86_64-apple-darwin]
-        default: aarch64-apple-darwin
+        options: [all, aarch64-apple-darwin, x86_64-apple-darwin]
+        default: all
 
 permissions:
   contents: read
@@ -38,6 +38,7 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       version: ${{ steps.release.outputs.version }}
       macos: ${{ steps.release.outputs.macos }}
+      macos_pattern: ${{ steps.release.outputs.macos_pattern }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -66,10 +67,10 @@ jobs:
               await new Promise(resolve => setTimeout(resolve, 15000));
             }
             throw new Error('Release run did not finish within five minutes');
-      - name: Download release plan from the triggering run
+      - name: Download release manifest from the triggering run
         uses: actions/download-artifact@v8.0.2
         with:
-          name: artifacts-plan-dist-manifest
+          name: release-manifest
           path: release-plan
           run-id: ${{ inputs.release-run-id }}
           github-token: ${{ github.token }}
@@ -85,7 +86,7 @@ jobs:
             const { verifyRelease, verifyMacosBuild } = require('./.github/scripts/verify-release.cjs');
             const release = await verifyRelease({
               run: JSON.parse(fs.readFileSync('release-run.json', 'utf8')),
-              manifest: JSON.parse(fs.readFileSync('release-plan/plan-dist-manifest.json', 'utf8')),
+              manifest: JSON.parse(fs.readFileSync('release-plan/release-manifest.json', 'utf8')),
               repository: process.env.GITHUB_REPOSITORY,
               defaultBranch: context.payload.repository.default_branch,
               github,
@@ -102,10 +103,11 @@ jobs:
                 const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
                   ...context.repo, run_id: process.env.MACOS_RUN_ID,
                 });
-                verifyMacosBuild({
+                const targets = verifyMacosBuild({
                   run, jobs, repository: process.env.GITHUB_REPOSITORY,
                   sha: release.sha, tag: `v${release.version}`, target: process.env.MACOS_TARGET,
                 });
+                core.setOutput('macos_pattern', targets.length > 1 ? 'macos-*' : `macos-${targets[0]}`);
               }
               core.setOutput('macos', Boolean(process.env.MACOS_RUN_ID));
             }
@@ -155,18 +157,19 @@ jobs:
           merge-multiple: true
           run-id: ${{ inputs.release-run-id }}
           github-token: ${{ github.token }}
-      - name: Download optional native Mac package
+      - name: Download optional native Mac package(s)
         if: needs.verify.outputs.macos == 'true'
         uses: actions/download-artifact@v8.0.2
         with:
-          name: macos-${{ inputs.macos-target }}
+          pattern: ${{ needs.verify.outputs.macos_pattern }}
           path: macos
+          merge-multiple: true
           run-id: ${{ inputs.macos-run-id }}
           github-token: ${{ github.token }}
-      - name: Select wheel for PyPI
+      - name: Select wheel(s) for PyPI
         if: needs.verify.outputs.macos == 'true'
         run: |
-          mkdir dist
+          mkdir -p dist
           cp macos/*.whl dist/
       - name: Publish using trusted publishing
         uses: pypa/gh-action-pypi-publish@v1.14.3
@@ -184,7 +187,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: artifacts-build-global
+          name: release-installers
           path: dist
           run-id: ${{ inputs.release-run-id }}
           github-token: ${{ github.token }}
@@ -193,8 +196,11 @@ jobs:
           node-version: "24"
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Ensure npm supports trusted publishing
-        run: npm install --global --ignore-scripts npm@11
+      - name: Verify bundled npm supports trusted publishing
+        run: |
+          npm_major="$(npm --version | cut -d. -f1)"
+          echo "Using bundled npm $(npm --version)"
+          test "$npm_major" -ge 11
       - name: Publish using trusted publishing
         run: npm publish --access public --provenance --ignore-scripts dist/swarmtop-npm-package.tar.gz
 
@@ -209,7 +215,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: artifacts-build-global
+          name: release-installers
           path: dist
           run-id: ${{ inputs.release-run-id }}
           github-token: ${{ github.token }}
@@ -252,23 +258,25 @@ jobs:
             });
 
   macos-assets:
-    name: Attach optional Mac archive
+    name: Attach optional Mac archive(s)
     needs: verify
     if: needs.verify.outputs.publish == 'true' && needs.verify.outputs.macos == 'true'
     runs-on: ubuntu-latest
+    environment: github-release
     permissions:
       actions: read
       contents: write
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: macos-${{ inputs.macos-target }}
+          pattern: ${{ needs.verify.outputs.macos_pattern }}
           path: macos
+          merge-multiple: true
           run-id: ${{ inputs.macos-run-id }}
           github-token: ${{ github.token }}
-      - name: Upload archive and checksum without changing installers
+      - name: Upload archive(s) and checksum(s) without changing installers
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: v${{ needs.verify.outputs.version }}
-        run: gh release upload "$RELEASE_TAG" macos/swarmtop-*-apple-darwin.tar.xz macos/swarmtop-*-apple-darwin.tar.xz.sha256
+        run: gh release upload "$RELEASE_TAG" macos/swarmtop-*-apple-darwin.tar.xz macos/swarmtop-*-apple-darwin.tar.xz.sha256 --clobber

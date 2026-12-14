@@ -17,9 +17,16 @@ function fixture() {
       head_sha: 'abc123',
     },
     manifest: {
-      announcement_tag: 'v0.1.0',
-      announcement_is_prerelease: false,
-      releases: [{ app_name: 'swarmtop', app_version: '0.1.0' }],
+      name: 'swarmtop',
+      version: '0.1.0',
+      tag: 'v0.1.0',
+      is_prerelease: false,
+      sha: 'abc123',
+      targets: [
+        'x86_64-unknown-linux-gnu',
+        'aarch64-unknown-linux-gnu',
+        'x86_64-pc-windows-msvc',
+      ],
     },
     github: {
       rest: {
@@ -67,10 +74,11 @@ test('stable release must match its tag, built commit, and default branch', asyn
     f => { f.run.event = 'pull_request'; },
     f => { f.run.head_branch = 'main'; },
     f => { f.run.head_sha = 'moved-tag'; },
-    f => { f.manifest.announcement_tag = 'v9.0.0'; },
-    f => { f.manifest.releases[0].app_name = 'other'; },
-    f => { f.manifest.releases[0].app_version = '0.1.0-rc.1'; },
-    f => { f.manifest.announcement_is_prerelease = undefined; },
+    f => { f.manifest.tag = 'v9.0.0'; },
+    f => { f.manifest.sha = 'different-sha'; },
+    f => { f.manifest.name = 'other'; },
+    f => { f.manifest.version = '0.1.0-rc.1'; },
+    f => { f.manifest.is_prerelease = undefined; },
     f => { f.github.rest.repos.compareCommits = async () => ({ data: { status: 'diverged' } }); },
     f => { f.github.rest.repos.compareCommits = async () => ({ data: { status: 'behind' } }); },
     f => { f.github.rest.repos.getReleaseByTag = async () => ({ data: { tag_name: 'v0.1.0', draft: true, prerelease: false } }); },
@@ -87,24 +95,38 @@ test('stable release must match its tag, built commit, and default branch', asyn
 
 test('prereleases are ineligible before source lookups', async () => {
   const f = fixture();
-  f.manifest.announcement_is_prerelease = true;
+  f.manifest.is_prerelease = true;
   f.github = null;
   assert.equal(await verifyRelease(f), null);
 });
 
-test('optional Mac publication requires a successful native job built from the same tag and commit', () => {
+test('optional Mac publication validates single or all Mac architectures from the same tag and commit', () => {
   const mac = () => ({
     run: { ...fixture().run, path: '.github/workflows/macos.yml', conclusion: 'failure' },
-    jobs: [{ name: 'Native macOS (aarch64-apple-darwin)', status: 'completed', conclusion: 'success' }],
+    jobs: [
+      { name: 'macOS (aarch64-apple-darwin)', status: 'completed', conclusion: 'success' },
+      { name: 'macOS (x86_64-apple-darwin)', status: 'completed', conclusion: 'failure' },
+    ],
     repository: 'jafreck/swarmtop',
     sha: 'abc123',
     tag: 'v0.1.0',
     target: 'aarch64-apple-darwin',
   });
-  assert.doesNotThrow(() => verifyMacosBuild(mac()), 'Another Mac architecture may be unavailable');
+  assert.deepEqual(verifyMacosBuild(mac()), ['aarch64-apple-darwin']);
+
+  const bothOk = mac();
+  bothOk.jobs[1].conclusion = 'success';
+  bothOk.target = 'all';
+  assert.deepEqual(verifyMacosBuild(bothOk), ['aarch64-apple-darwin', 'x86_64-apple-darwin']);
+
+  const allPartialFail = mac();
+  allPartialFail.target = 'all';
+  assert.throws(() => verifyMacosBuild(allPartialFail));
+
   const retry = mac();
   retry.run.event = 'workflow_dispatch';
-  assert.doesNotThrow(() => verifyMacosBuild(retry));
+  assert.deepEqual(verifyMacosBuild(retry), ['aarch64-apple-darwin']);
+
   for (const mutate of [
     f => { f.run.event = 'pull_request'; },
     f => { f.run.head_branch = 'main'; },
