@@ -8,7 +8,7 @@
   release/installer script tests, and Actions-lockfile verification directly on PRs
   and `main`. PRs also run a cached Linux Python wheel + sdist packaging smoke test.
   Superseded PR CI runs are cancelled.
-- `Release` runs **only on `v*` tag pushes** (never on PRs). It validates the tag
+- `Release` publishes **only on `v*` tag pushes** (never on PRs). It validates the tag
   against `Cargo.toml`, builds the required Linux (x86-64/ARM64) and Windows (x86-64)
   archives and Python wheels in a single cached matrix, verifies SHA-256 checksums,
   generates `SHA256SUMS.txt`, `Formula/swarmtop.rb`, and `swarmtop-npm-package.tar.gz`,
@@ -146,6 +146,25 @@ gh workflow run publish-registries.yml --ref main -f release-run-id=<release-run
 ```
 
 Only successful stable-tag builds pass verification, including manual retries.
+
+### Recovering a packaging failure without moving a tag
+
+If a deterministic archive-packaging error prevents a tag build from finishing,
+fix and review the packaging helper on `main`. Rebuild the original source:
+
+```sh
+gh workflow run release.yml --ref main -f tag=v0.1.0 -f source_sha=<original-full-tag-SHA>
+```
+
+This mode checks that the tag still points to the supplied commit on the default
+branch. Only the packaging helper comes from the workflow commit; the application,
+wheel sources, and installer generator come from the tag. The normal validation,
+build, wheel smoke tests, and installer checksum checks must all pass. The run
+produces artifacts only: it cannot publish a release or dispatch registry jobs.
+To finish the existing draft, a maintainer must verify the run, manifest, and
+checksums, inspect the archive contents, upload the verified files, and publish
+the draft against the unchanged tag. Do not pass this run to the registry
+publisher or move the tag to the packaging fix.
 
 ### Optional macOS distribution
 
