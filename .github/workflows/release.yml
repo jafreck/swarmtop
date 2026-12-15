@@ -200,7 +200,7 @@ jobs:
           if-no-files-found: error
 
   installers:
-    name: Generate checksums, Homebrew & npm packages
+    name: Generate checksums and npm package
     needs: [validate, build]
     runs-on: ubuntu-latest
     steps:
@@ -216,7 +216,7 @@ jobs:
           pattern: release-assets-*
           path: target/release-assets
           merge-multiple: true
-      - name: Build SHA256SUMS, Homebrew formula, and npm tarball
+      - name: Build SHA256SUMS and npm tarball
         run: |
           node .github/scripts/build-installers.cjs \
             --assets-dir target/release-assets \

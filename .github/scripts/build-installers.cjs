@@ -16,9 +16,9 @@ function computeSha256(filePath) {
   return hash.digest('hex');
 }
 
-function verifyArchiveChecksums(assetsDir) {
+function verifyArchiveChecksums(assetsDir, targets = REQUIRED_TARGETS) {
   const entries = [];
-  for (const spec of REQUIRED_TARGETS) {
+  for (const spec of targets) {
     const filename = `swarmtop-${spec.target}.${spec.ext}`;
     const archivePath = path.join(assetsDir, filename);
     const shaPath = path.join(assetsDir, `${filename}.sha256`);
@@ -34,11 +34,13 @@ function verifyArchiveChecksums(assetsDir) {
   return entries;
 }
 
-function generateHomebrewFormula({ version, repository, checksums }) {
-  assert.match(version, /^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/, 'Invalid version');
-  const linuxX64 = checksums.find(e => e.target === 'x86_64-unknown-linux-gnu');
-  const linuxArm64 = checksums.find(e => e.target === 'aarch64-unknown-linux-gnu');
-  assert(linuxX64 && linuxArm64, 'Linux x86_64 and aarch64 archives are required for Homebrew');
+function generateHomebrewFormula({ version, repository, assetsDir }) {
+  assert.match(version, /^\d+\.\d+\.\d+$/, 'Expected a stable version for Homebrew');
+  const [linuxX64, linuxArm64, macArm64] = verifyArchiveChecksums(assetsDir, [
+    { target: 'x86_64-unknown-linux-gnu', ext: 'tar.xz' },
+    { target: 'aarch64-unknown-linux-gnu', ext: 'tar.xz' },
+    { target: 'aarch64-apple-darwin', ext: 'tar.xz' },
+  ]);
 
   const baseUrl = `https://github.com/${repository}/releases/download/v${version}`;
   return [
@@ -47,6 +49,12 @@ function generateHomebrewFormula({ version, repository, checksums }) {
     `  homepage "https://github.com/${repository}#readme"`,
     `  version "${version}"`,
     '  license any_of: ["MIT", "Apache-2.0"]',
+    '',
+    '  on_macos do',
+    '    depends_on arch: :arm64',
+    `    url "${baseUrl}/${macArm64.filename}"`,
+    `    sha256 "${macArm64.sha256}"`,
+    '  end',
     '',
     '  on_linux do',
     '    if Hardware::CPU.intel?',
@@ -218,11 +226,7 @@ function buildInstallers({ assetsDir, outDir, repoRoot, version, repository }) {
   const sumsContent = `${checksums.map(e => `${e.sha256}  ${e.filename}`).join('\n')}\n`;
   fs.writeFileSync(path.join(outDir, 'SHA256SUMS.txt'), sumsContent);
 
-  // 2. Homebrew formula
-  const formula = generateHomebrewFormula({ version, repository, checksums });
-  fs.writeFileSync(path.join(outDir, 'swarmtop.rb'), formula);
-
-  // 3. npm package tarball
+  // 2. npm package tarball
   const stageRoot = fs.mkdtempSync(path.join(outDir, '.npm-stage-'));
   try {
     const pkgDir = path.join(stageRoot, 'package');
@@ -251,13 +255,16 @@ if (require.main === module) {
     assert(idx !== -1 && args[idx + 1], `Missing required flag ${flag}`);
     return args[idx + 1];
   };
-  buildInstallers({
+  const options = {
     assetsDir: get('--assets-dir'),
-    outDir: get('--out-dir'),
-    repoRoot: process.cwd(),
     version: get('--version'),
     repository: get('--repository'),
-  });
+  };
+  if (args.includes('--homebrew')) {
+    process.stdout.write(generateHomebrewFormula(options));
+  } else {
+    buildInstallers({ ...options, outDir: get('--out-dir'), repoRoot: process.cwd() });
+  }
 }
 
 module.exports = {

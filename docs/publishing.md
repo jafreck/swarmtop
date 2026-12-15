@@ -11,13 +11,13 @@
 - `Release` publishes **only on `v*` tag pushes** (never on PRs). It validates the tag
   against `Cargo.toml`, builds the required Linux (x86-64/ARM64) and Windows (x86-64)
   archives and Python wheels in a single cached matrix, verifies SHA-256 checksums,
-  generates `SHA256SUMS.txt`, `Formula/swarmtop.rb`, and `swarmtop-npm-package.tar.gz`,
+  generates `SHA256SUMS.txt` and `swarmtop-npm-package.tar.gz`,
   publishes (or undrafts) the GitHub Release, and dispatches `Publish registries` for
   stable releases. It never waits for a Mac.
 - `macOS (best effort)` is independent: native Apple Silicon tests on `main`, and
   both `aarch64-apple-darwin` and `x86_64-apple-darwin` archive/wheel builds on
-  `macos-15` for `v*` tags and manual runs. Its status is never a required merge
-  check or release/publishing dependency.
+  `macos-15` for `v*` tags and manual tag runs. Apple Silicon is required for
+  promoting the Homebrew formula, not for merging or publishing the base release.
 - `Publish registries` independently verifies a successful required release build
   before publishing packages via OIDC / scoped GitHub App token. Optional Mac
   artifacts use a separate reviewed manual invocation.
@@ -73,7 +73,9 @@ on `jafreck/homebrew-tap`, and configure the `homebrew` GitHub environment in
 
 The publishing job mints an installation token explicitly scoped to that tap and
 Contents write permission. It expires within an hour and is revoked at job end.
-Only the generated formula is uploaded via the GitHub API; it is not executed.
+Only the exact formula that passed the native Apple Silicon gate is uploaded via
+the GitHub API. Formula code runs in the unprivileged test job, never in the job
+holding the tap token.
 The App private key remains a long-lived secret: limit its installation scope,
 protect the environment with reviewers, and rotate the key as needed. Do not
 store it as a repository-wide secret or expose it to build jobs.
@@ -124,16 +126,16 @@ version. If you prepared a draft, do not publish it manually: the successful
 
 The release workflow validates the crate, builds required archives and Python wheels
 for Linux (x86-64 and ARM64) and Windows (x86-64) with `--profile dist --locked`,
-verifies every SHA-256 checksum, and generates `SHA256SUMS.txt`, `Formula/swarmtop.rb`,
-and `swarmtop-npm-package.tar.gz`. When it completes, `Publish registries`
-independently verifies the run and publishes stable releases to registries and
-the tap; prerelease tags produce GitHub prereleases only. No package is published
+verifies every SHA-256 checksum, and generates `SHA256SUMS.txt` and
+`swarmtop-npm-package.tar.gz`. When it completes, `Publish registries`
+independently verifies the run and publishes stable releases to registries;
+prerelease tags produce GitHub prereleases only. No package is published
 until its environment protection rules are satisfied.
 
-The Homebrew formula and npm/shell installers advertise only the required
-Linux/Windows binaries. macOS users can build from source or use optional native
-archives/wheels when available. Adding a Mac archive later does not rewrite
-already published installers to point at assets that might be missing.
+The npm wrapper supports Linux and Windows. The Homebrew tap serves Linux x86-64,
+Linux ARM64, and Apple Silicon macOS. Its single formula stays on the last tested
+version until the [Mac publication step](#optional-macos-distribution) succeeds
+for Apple Silicon. Intel Mac archives, if available, are manual downloads.
 
 Registry publication is not atomic. If a job fails after another registry has
 accepted a version, do not overwrite that version or rerun successful publishing
@@ -168,7 +170,7 @@ publisher or move the tag to the packaging fix.
 
 ### Optional macOS distribution
 
-The separate Mac workflow does not participate in required CI or release jobs.
+The separate Mac workflow does not block the base GitHub release or other registries.
 To retry a native build for an already released tag:
 
 ```sh
@@ -187,10 +189,18 @@ gh workflow run publish-registries.yml --ref main \
 
 Pass `aarch64-apple-darwin` or `x86_64-apple-darwin` to publish only one
 architecture. The publisher verifies the Mac job(s), repository, tag, and source
-SHA against the required release. This invocation does not republish the crate,
-npm package, or tap; it attaches the archive(s)/checksum(s) behind the
-`github-release` environment gate and uses PyPI OIDC for the new wheel(s). No Mac
-job or optional publication can block the required release.
+SHA against the required release. This invocation does not republish the crate
+or npm package. It attaches the archive(s)/checksum(s) behind the `github-release`
+environment gate and uses PyPI OIDC for the new wheel(s). Already published Mac
+assets must be byte-identical on retry; do not replace a URL pinned by Homebrew.
+
+Selecting `aarch64-apple-darwin` or `all` also promotes the Homebrew tap:
+the publisher checks both Linux archives and the Apple Silicon archive against
+their SHA-256 sidecars. On a native `macos-15` ARM runner it installs the candidate
+formula from the public release URL, runs `brew test`, and verifies the installed
+binary's architecture, version, and demo JSON. Only then can the `homebrew`
+environment publish those same formula bytes. An Intel-only run never advances
+the tap. A missing Mac build or failed smoke test leaves the tap unchanged.
 
 When hosted Macs remain unavailable, validate the exact commit locally using
 `cargo test --locked --all-targets` and strict Clippy. To prepare local Mac files:
@@ -203,8 +213,20 @@ maturin build --profile dist --locked --target aarch64-apple-darwin --out target
 Smoke-test the installed wheel and archive executable, record the source SHA and
 checksums, and attach validated archives manually to the draft/release. Locally
 built wheels require a separate reviewed publication; do not pretend they came
-from a hosted OIDC build or pass a different run's ID. Mac source installation
-remains available if neither hosted nor locally supplied binaries are present.
+from a hosted OIDC build or pass a different run's ID. To check a recovered
+release manually, put the three Homebrew archives and their `.sha256` files in
+one directory and run the same gate on a clean native Apple Silicon Homebrew
+installation:
+
+```sh
+node .github/scripts/build-installers.cjs --homebrew --assets-dir "$assets" \
+  --version 0.1.0 --repository jafreck/swarmtop > "$tmp/swarmtop.rb"
+XDG_CONFIG_HOME="$tmp/config" bash .github/scripts/test-homebrew.sh "$tmp/swarmtop.rb" 0.1.0
+```
+
+Use only a stable released tag, check the archive provenance, and publish only
+the tested formula. Never substitute a wheel test or a cross-compiled binary
+for actually installing the formula on Apple Silicon.
 
 ### Initial release checklist
 
