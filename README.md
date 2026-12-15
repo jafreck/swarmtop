@@ -21,7 +21,7 @@ Registry packages and installers become available with the first published relea
 # Cargo (macOS, Linux, Windows)
 cargo install swarmtop --locked
 
-# Homebrew (Linux)
+# Homebrew (Apple Silicon macOS, Linux x86-64/ARM64)
 brew install jafreck/tap/swarmtop
 
 # Python / pipx (macOS, Linux, Windows)

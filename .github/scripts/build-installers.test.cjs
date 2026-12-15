@@ -7,6 +7,7 @@ const { test } = require('node:test');
 const {
   REQUIRED_TARGETS,
   buildInstallers,
+  generateHomebrewFormula,
   computeSha256,
   verifyArchiveChecksums,
 } = require('./build-installers.cjs');
@@ -31,7 +32,7 @@ function makeTempFixtures() {
   return { root, assetsDir, outDir, repoRoot };
 }
 
-test('buildInstallers verifies checksums and generates SHA256SUMS, Homebrew formula, and npm tarball', () => {
+test('required installers do not depend on or advertise optional Mac assets', () => {
   const { root, assetsDir, outDir, repoRoot } = makeTempFixtures();
   try {
     const { checksums } = buildInstallers({
@@ -49,12 +50,7 @@ test('buildInstallers verifies checksums and generates SHA256SUMS, Homebrew form
       assert(sums.includes(`${c.sha256}  ${c.filename}`));
     }
 
-    const formula = fs.readFileSync(path.join(outDir, 'swarmtop.rb'), 'utf8');
-    assert(formula.includes('class Swarmtop < Formula'));
-    assert(formula.includes('version "0.1.0"'));
-    assert(formula.includes('swarmtop-x86_64-unknown-linux-gnu.tar.xz'));
-    assert(formula.includes('swarmtop-aarch64-unknown-linux-gnu.tar.xz'));
-    assert(!formula.includes('apple-darwin'), 'Homebrew formula must not advertise missing macOS archives');
+    assert(!fs.existsSync(path.join(outDir, 'swarmtop.rb')));
 
     const npmTarball = path.join(outDir, 'swarmtop-npm-package.tar.gz');
     assert(fs.existsSync(npmTarball));
@@ -75,6 +71,27 @@ test('buildInstallers verifies checksums and generates SHA256SUMS, Homebrew form
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Homebrew requires a verified Apple Silicon archive and preserves both Linux downloads', t => {
+  const { root, assetsDir } = makeTempFixtures();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const formula = () => generateHomebrewFormula({ assetsDir, version: '0.1.0', repository: 'jafreck/swarmtop' });
+  const mac = 'swarmtop-aarch64-apple-darwin.tar.xz';
+  const p = path.join(assetsDir, mac);
+  assert.throws(formula, /Missing required release archive: swarmtop-aarch64-apple-darwin/);
+  fs.writeFileSync(p, 'Apple Silicon fixture');
+  assert.throws(formula, /Missing checksum file/);
+  fs.writeFileSync(`${p}.sha256`, `${computeSha256(p)}  ${mac}\n`);
+  const rb = formula();
+  assert.match(rb, /on_macos do\n    depends_on arch: :arm64/);
+  for (const name of [mac, ...REQUIRED_TARGETS.filter(s => s.platform === 'linux').map(s => `swarmtop-${s.target}.${s.ext}`)]) {
+    assert(rb.includes(`releases/download/v0.1.0/${name}"`));
+    assert(rb.includes(`sha256 "${computeSha256(path.join(assetsDir, name))}"`));
+  }
+  assert(!rb.includes('x86_64-apple-darwin'));
+  fs.appendFileSync(p, ' changed');
+  assert.throws(formula, /Checksum mismatch/);
 });
 
 test('verifyArchiveChecksums rejects tampered archives and missing files', () => {
