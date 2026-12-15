@@ -33,15 +33,8 @@ cp README.md LICENSE-MIT LICENSE-APACHE "$stage/"
 
 abs_out="$(cd "$out_dir" && pwd)"
 if [ "$archive_ext" = "zip" ]; then
-  if command -v pwsh >/dev/null 2>&1; then
-    pwsh -NoProfile -Command "Compress-Archive -Path '$stage' -DestinationPath '$abs_out/$archive' -Force"
-  elif command -v powershell.exe >/dev/null 2>&1; then
-    stage_win="$(cygpath -w "$stage" 2>/dev/null || printf '%s' "$stage")"
-    dest_win="$(cygpath -w "$abs_out/$archive" 2>/dev/null || printf '%s' "$abs_out/$archive")"
-    powershell.exe -NoProfile -Command "Compress-Archive -Path '$stage_win' -DestinationPath '$dest_win' -Force"
-  else
-    (cd "target/release-stage" && zip -qr "$abs_out/$archive" "$name")
-  fi
+  # Pass paths as arguments so Git Bash can translate them for native Python.
+  python -m zipfile -c "$out_dir/$archive" "$stage"
 else
   tar -cJf "$abs_out/$archive" -C "target/release-stage" "$name"
 fi
